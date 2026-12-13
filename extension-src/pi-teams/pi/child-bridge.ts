@@ -11,6 +11,8 @@ import { EMPTY_USAGE, type UsageSummary } from "../domain/agent-run.js";
 import {
 	CHILD_MAX_FRAME_BYTES,
 	CHILD_PROTOCOL_VERSION,
+	CHILD_RUN_INDEX_MAX_IDS,
+	CHILD_RUN_INDEX_MAX_RUN_ID_LENGTH,
 	type ChildBootstrap,
 	type ChildControlCommand,
 	type ChildEvent,
@@ -19,6 +21,7 @@ import {
 	ChildProtocolError,
 	type ChildReply,
 	type ChildRequest,
+	type ChildRunIndexFinality,
 	type ChildState,
 	type ChildStateEnvelope,
 	type ChildTranscriptSnapshot,
@@ -26,12 +29,14 @@ import {
 	isRecord,
 	parseChildIdentity,
 	parseChildRequest,
+	parseChildRunIndexFinality,
 	requireString,
 } from "../domain/child-protocol.js";
 import { boundedToolResult, type TranscriptItem } from "../domain/transcript.js";
 import { currentPlatform, isWindowsPipeEndpoint, validateControlEndpoints } from "./child-endpoint.js";
 import { type ChildMailboxHandle, createChildMailboxTool, watchChildMailbox } from "./child-mailbox.js";
 import { childSessionMetadata } from "./child-session-stats.js";
+import { createNativeTaskPublication } from "./native-task-publication.js";
 import { createTeamTaskTools } from "./team-task-tools.js";
 
 const MAX_TRANSCRIPT_ITEMS = 256;
@@ -46,12 +51,12 @@ const BOOTSTRAP_ENV = "PI_TEAMS_BOOTSTRAP";
 // socket is the local parent-death signal. A short reconnect grace absorbs
 // the parent's own client reconnect; staying silent past it means the parent
 // is gone and the child stops itself.
+const OWNER_ACQUISITION_DEADLINE_MS = 30_000;
 const CONTROL_LOSS_GRACE_MS = 5_000;
-/** Bounded wait for a cooperative abort to settle before force-preserving. */
-const CONTROL_LOSS_SETTLE_MS = 5_000;
-/** Last-resort exit if a wedged host shutdown outlives the annotation. */
+const CONTROL_LOSS_ABORT_MS = 500;
+const CONTROL_LOSS_SHUTDOWN_MS = 1_000;
+/** Last-resort exit if a wedged host shutdown outlives result preservation. */
 const CONTROL_LOSS_EXIT_MS = 3_000;
-const CONTROL_LOSS_POLL_MS = 100;
 /** First line of the preserved artifact when the parent control socket is lost. */
 const CONTROL_LOSS_ANNOTATION = "stopped: parent control lost";
 const SOFT_LIMIT_NOTICE = "subagents: soft turn limit reached — steering the agent to wrap up.";
@@ -105,6 +110,7 @@ export interface ChildBridgeHandle {
 	state(): ChildState;
 	startMailboxRun(text: string): Promise<void>;
 	publishNativeEvent(event: ChildBridgeNativeEvent): void;
+	publishMailboxTrace?(direction: "sent" | "received", messageId: string): void;
 	failActiveRun(error: unknown): void;
 	close(): Promise<void>;
 }
@@ -206,6 +212,10 @@ export function parseChildBootstrap(value: unknown): ChildBootstrap {
 		}
 		return count as number;
 	};
+	if (value.traceMetadata !== undefined && typeof value.traceMetadata !== "boolean")
+		throw new ChildProtocolError("invalid_bootstrap", "traceMetadata must be a boolean");
+	if (value.disableCacheWarming !== undefined && typeof value.disableCacheWarming !== "boolean")
+		throw new ChildProtocolError("invalid_bootstrap", "disableCacheWarming must be a boolean");
 	const maxTurns = readCount("maxTurns");
 	const graceTurns = readCount("graceTurns");
 	const teamDir = parseOptionalString(value, "teamDir", 4_096);
@@ -239,6 +249,8 @@ export function parseChildBootstrap(value: unknown): ChildBootstrap {
 		...(model !== undefined ? { model } : {}),
 		...(thinking !== undefined ? { thinking } : {}),
 		...(tools !== undefined ? { tools } : {}),
+		...(value.traceMetadata !== undefined ? { traceMetadata: value.traceMetadata } : {}),
+		...(value.disableCacheWarming !== undefined ? { disableCacheWarming: value.disableCacheWarming } : {}),
 		...(maxTurns !== undefined ? { maxTurns } : {}),
 		...(graceTurns !== undefined ? { graceTurns } : {}),
 		...(teamDir !== undefined && teamKey !== undefined && teammateName !== undefined
@@ -370,11 +382,16 @@ function extractText(content: unknown): string {
 	return previewContent(content).text;
 }
 
-function delay(ms: number): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const timer = setTimeout(resolve, ms);
-	timer.unref();
-	return promise;
+function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+	return new Promise<void>((resolve) => {
+		const timer = setTimeout(finish, ms);
+		timer.unref();
+		function finish(): void {
+			clearTimeout(timer);
+			resolve();
+		}
+		void promise.then(finish, finish);
+	});
 }
 
 export function normalizeMessage(message: unknown): TranscriptItem[] {
@@ -520,6 +537,10 @@ class ChildRuntime {
 	private transcriptCursor: number;
 	private sequence = 0;
 	private activeRun: ActiveRun | undefined;
+	private allocationQuiesced = false;
+	private runIndexIncompleteReason: string | undefined;
+	private readonly managedRunIds = new Set<string>();
+	private finalRunIndex: ChildRunIndexFinality | undefined;
 	private lastOutcome: ChildOutcome | undefined;
 	private usage: UsageSummary = { ...EMPTY_USAGE };
 	private turns = 0;
@@ -531,7 +552,6 @@ class ChildRuntime {
 	private messageRevision = 0;
 	private currentMessageId: string | undefined;
 	private pendingMailbox: { runId: string; prompt: string; resolve(): void; reject(error: unknown): void } | undefined;
-	private firstRunId: string | undefined;
 	private shuttingDown = false;
 	private shutdownStarted = false;
 	/** Set once control loss is confirmed; annotates the preserved result. */
@@ -625,12 +645,14 @@ class ChildRuntime {
 
 	publishNativeEvent(event: ChildBridgeNativeEvent): void {
 		if (event.type === "message_start") {
+			this.latestPartialAssistant = undefined;
 			this.currentMessageId = `${this.activeRun?.runId ?? "history"}:${++this.messageStreamOrdinal}`;
 			this.messageRevision = 0;
 			this.partialItems.length = 0;
 			return;
 		}
 		if (event.type === "message_update") {
+			if (isRecord(event.message) && event.message.role === "assistant") this.latestPartialAssistant = event.message;
 			const messageId = this.currentMessageId ?? `${this.activeRun?.runId ?? "history"}:${++this.messageStreamOrdinal}`;
 			this.currentMessageId = messageId;
 			const partialItems = normalizeMessage(event.message)
@@ -650,6 +672,7 @@ class ChildRuntime {
 			return;
 		}
 		if (event.type === "message_end") {
+			this.latestPartialAssistant = undefined;
 			const items = normalizeMessage(event.message).map((item, index) => ({
 				...item,
 				id: `${this.currentMessageId ?? `message:${this.transcriptCursor}`}:${index}`,
@@ -773,11 +796,13 @@ class ChildRuntime {
 	}
 
 	private latestAssistant: Record<string, unknown> | undefined;
+	private latestPartialAssistant: Record<string, unknown> | undefined;
 
 	async handle(method: string, params: Record<string, unknown>): Promise<unknown> {
-		if (this.shuttingDown && method !== "state" && method !== "shutdown")
+		if (this.shuttingDown && method !== "state" && method !== "shutdown" && method !== "quiesce_run_index")
 			throw new ChildProtocolError("shutting_down", "Child is shutting down");
 		if (method === "hello" || method === "state") return this.envelope();
+		if (method === "quiesce_run_index") return this.quiesceRunIndex();
 		if (method === "prompt") return this.startRun(params);
 		if (method === "steer") return this.steer(params);
 		if (method === "abort") return this.abort(params);
@@ -827,6 +852,7 @@ class ChildRuntime {
 	}
 
 	async startMailboxRun(text: string): Promise<void> {
+		this.requireAllocationOpen();
 		if (this.shuttingDown) throw new ChildProtocolError("shutting_down", "Child is shutting down");
 		if (this.activeRun) throw new ChildProtocolError("busy", "Child is already running");
 		if (text.length === 0 || text.length > 262_144)
@@ -834,6 +860,7 @@ class ChildRuntime {
 		if (this.pendingMailbox) throw new ChildProtocolError("busy", "A mailbox assignment is awaiting capacity");
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		const runId = randomUUID();
+		this.recordManagedRunId(runId);
 		this.pendingMailbox = { runId, prompt: text, resolve, reject };
 		// Only assignment metadata crosses the control socket. Peer content stays
 		// in the child's mailbox; the lead grants the existing active-run capacity.
@@ -842,6 +869,7 @@ class ChildRuntime {
 	}
 
 	private async admitMailboxRun(runId: string): Promise<unknown> {
+		this.requireAllocationOpen();
 		const pending = this.pendingMailbox;
 		if (!pending || pending.runId !== runId)
 			throw new ChildProtocolError("stale_run", "Mailbox assignment is no longer pending");
@@ -857,12 +885,23 @@ class ChildRuntime {
 	}
 
 	private async startRun(params: Record<string, unknown>, origin?: "mailbox"): Promise<unknown> {
-		const runId = requireString(params.runId, "runId");
-		if (runId.length > 121) throw new ChildProtocolError("invalid_request", "runId exceeds the supported length");
+		this.requireAllocationOpen();
+		let runId: string;
+		try {
+			runId = requireString(params.runId, "runId");
+		} catch (error) {
+			this.latchRunIndexIncomplete("invalid_run_id");
+			throw error;
+		}
+		if (runId.length > CHILD_RUN_INDEX_MAX_RUN_ID_LENGTH) {
+			this.latchRunIndexIncomplete("invalid_run_id");
+			throw new ChildProtocolError("invalid_request", "runId exceeds the supported length");
+		}
 		const prompt = requireString(params.prompt, "prompt", 262_144);
 		if (this.activeRun) throw new ChildProtocolError("busy", `Child is already running ${this.activeRun.runId}`);
 		if (this.recentRunIds.has(runId))
 			throw new ChildProtocolError("duplicate_run", "This runId has already been used by the child");
+		this.recordManagedRunId(runId);
 		this.recentRunIds.add(runId);
 		if (this.recentRunIds.size > 1_024) this.recentRunIds.delete(this.recentRunIds.values().next().value as string);
 		const maxTurns = params.maxTurns === undefined ? this.bootstrap.maxTurns : params.maxTurns;
@@ -878,8 +917,8 @@ class ChildRuntime {
 			...(typeof maxTurns === "number" ? { maxTurns } : {}),
 			...(typeof graceTurns === "number" ? { graceTurns } : {}),
 		};
-		this.firstRunId ??= runId;
 		this.latestAssistant = undefined;
+		this.latestPartialAssistant = undefined;
 		this.usage = { ...EMPTY_USAGE };
 		this.turns = 0;
 		this.toolUses = 0;
@@ -921,6 +960,47 @@ class ChildRuntime {
 		}
 		if (this.activeRun?.runId === runId) this.emit("activity", runId, { kind: "abort_accepted" });
 		return { accepted: true, runId };
+	}
+
+	private requireAllocationOpen(): void {
+		if (this.allocationQuiesced)
+			throw new ChildProtocolError("run_index_quiesced", "Child run allocation is permanently quiesced");
+	}
+
+	private latchRunIndexIncomplete(reason: string): void {
+		this.runIndexIncompleteReason ??= reason;
+	}
+
+	private recordManagedRunId(runId: unknown): void {
+		if (typeof runId !== "string" || runId.length === 0 || runId.length > CHILD_RUN_INDEX_MAX_RUN_ID_LENGTH) {
+			this.latchRunIndexIncomplete("invalid_run_id");
+			return;
+		}
+		if (this.managedRunIds.has(runId)) return;
+		if (this.managedRunIds.size >= CHILD_RUN_INDEX_MAX_IDS) {
+			this.latchRunIndexIncomplete("run_id_overflow");
+			return;
+		}
+		this.managedRunIds.add(runId);
+	}
+
+	private quiesceRunIndex(): ChildRunIndexFinality {
+		if (this.finalRunIndex) return this.finalRunIndex;
+		this.allocationQuiesced = true;
+		const reason = this.runIndexIncompleteReason;
+		this.finalRunIndex = parseChildRunIndexFinality(
+			{
+				version: 1,
+				childId: this.bootstrap.childId,
+				pid: process.pid,
+				finalSeq: this.sequence,
+				state: reason ? "incomplete" : "complete",
+				runIds: [...this.managedRunIds].sort(),
+				...(reason ? { reason } : {}),
+			},
+			this.bootstrap.childId,
+		);
+		return this.finalRunIndex;
 	}
 
 	private requireActiveRun(runId: string, operation: string): ActiveRun {
@@ -969,8 +1049,9 @@ class ChildRuntime {
 
 	/**
 	 * Full-result channel (roadmap 1.1b): the complete final answer is
-	 * persisted to <sessionDir>/result.md before the outcome leaves the
-	 * child. The inline outcome copy stays MAX_TEXT_CHARS-bounded for the
+	 * persisted exclusively at <sessionDir>/runs/<sha256(runId)>/result.md
+	 * before the outcome leaves the child; an existing artifact is never
+	 * replaced. The inline outcome copy stays MAX_TEXT_CHARS-bounded for the
 	 * parent's context economy; the file is the authoritative full copy the
 	 * parent re-reads at will. Write failure never blocks settlement — the
 	 * outcome degrades to the inline copy without a resultFile pointer.
@@ -983,16 +1064,13 @@ class ChildRuntime {
 				? `${CONTROL_LOSS_ANNOTATION}\n\n${text}`
 				: CONTROL_LOSS_ANNOTATION
 			: text;
-		if (body.length === 0) return undefined;
 		const runId = this.activeRun?.runId;
-		const resultDir =
-			runId && runId !== this.firstRunId
-				? join(this.bootstrap.sessionDir, "runs", createHash("sha256").update(runId).digest("hex"))
-				: this.bootstrap.sessionDir;
+		if (body.length === 0 || runId === undefined) return undefined;
+		const resultDir = join(this.bootstrap.sessionDir, "runs", createHash("sha256").update(runId).digest("hex"));
 		const file = join(resultDir, "result.md");
 		try {
 			mkdirSync(resultDir, { recursive: true, mode: 0o700 });
-			writeFileSync(file, body, { mode: 0o600 });
+			writeFileSync(file, body, { mode: 0o600, flag: "wx" });
 			return file;
 		} catch {
 			return undefined;
@@ -1001,9 +1079,9 @@ class ChildRuntime {
 
 	/**
 	 * Session-bound lifetime (ADR 0007 §1): the authenticated control socket
-	 * disappeared and did not come back. Abort the current turn through the
-	 * native cooperative path, give settlement a bounded window to flush and
-	 * persist the annotated partial result, then stop the host process — the
+	 * disappeared and did not come back. Preserve the current partial result
+	 * before invoking abort or shutdown; native settlement may remain unresolved.
+	 * The parent-death path then stops the host process — the
 	 * headless worker exits and the interactive TUI pane closes with it. A
 	 * hung parent that never dropped the socket changes nothing: the child
 	 * simply runs to completion.
@@ -1016,26 +1094,20 @@ class ChildRuntime {
 		const run = this.activeRun;
 		if (run) {
 			run.abortRequested = true;
-			try {
-				await this.host.abort();
-			} catch {
-				// The annotated artifact is written regardless of abort acceptance.
-			}
-			const deadline = Date.now() + CONTROL_LOSS_SETTLE_MS;
-			while (this.activeRun === run && Date.now() < deadline) {
-				await delay(CONTROL_LOSS_POLL_MS);
-			}
-			if (this.activeRun === run) {
-				// No native settlement in the window: preserve directly.
-				const resultFile = this.persistFullResult(this.latestAssistant ? fullTextOf(this.latestAssistant.content) : "");
-				this.finish(run.runId, { runId: run.runId, status: "stopped", ...(resultFile ? { resultFile } : {}) });
-			}
+			// Publish before invoking any host hook: abort, native settlement and
+			// shutdown can all wedge, but none may delay this immutable snapshot.
+			const assistant = this.latestPartialAssistant ?? this.latestAssistant;
+			const resultFile = this.persistFullResult(assistant ? fullTextOf(assistant.content) : "");
+			this.finish(run.runId, { runId: run.runId, status: "stopped", ...(resultFile ? { resultFile } : {}) });
+			await settleWithin(
+				Promise.resolve().then(() => this.host.abort()),
+				CONTROL_LOSS_ABORT_MS,
+			);
 		}
-		try {
-			await this.host.shutdown();
-		} catch {
-			// The caller's failsafe exit covers a wedged shutdown.
-		}
+		await settleWithin(
+			Promise.resolve().then(() => this.host.shutdown()),
+			CONTROL_LOSS_SHUTDOWN_MS,
+		);
 	}
 
 	private settleActiveRun(): void {
@@ -1102,6 +1174,9 @@ class ChildRuntime {
 		});
 	}
 
+	publishMailboxTrace(direction: "sent" | "received", messageId: string): void {
+		if (this.bootstrap.traceMetadata) this.emit("mailbox_trace", this.activeRun?.runId, { direction, messageId });
+	}
 	private emit(event: ChildEventName, runId: string | undefined, payload: Record<string, unknown>): void {
 		const childEvent: ChildEvent = {
 			type: "event",
@@ -1144,6 +1219,7 @@ export async function startChildBridge(bootstrap: ChildBootstrap, host: ChildBri
 		state: () => runtime.state(),
 		startMailboxRun: (text) => runtime.startMailboxRun(text),
 		publishNativeEvent: (event) => runtime.publishNativeEvent(event),
+		publishMailboxTrace: (direction, id) => runtime.publishMailboxTrace(direction, id),
 		failActiveRun: (error) => runtime.failActiveRun(error),
 		close: () => closeChildSocket(server),
 	};
@@ -1170,19 +1246,30 @@ async function openChildSocket(bootstrap: ChildBootstrap, runtime: ChildRuntime)
 	let connections = 0;
 	let ownerConnections = 0;
 	let intentionalClose = false;
+	let initialOwnerTimer: NodeJS.Timeout | undefined;
 	let controlLossTimer: NodeJS.Timeout | undefined;
+	const cancelInitialOwnerDeadline = (): void => {
+		if (initialOwnerTimer !== undefined) {
+			clearTimeout(initialOwnerTimer);
+			initialOwnerTimer = undefined;
+		}
+	};
 	const cancelControlLossWatch = (): void => {
 		if (controlLossTimer !== undefined) {
 			clearTimeout(controlLossTimer);
 			controlLossTimer = undefined;
 		}
 	};
+	const disarmControlLossWatches = (): void => {
+		cancelInitialOwnerDeadline();
+		cancelControlLossWatch();
+	};
 	const armControlLossWatch = (): void => {
-		if (intentionalClose) return;
+		if (intentionalClose || ownerConnections > 0) return;
 		cancelControlLossWatch();
 		controlLossTimer = setTimeout(() => {
 			controlLossTimer = undefined;
-			void terminateAfterControlLoss(server, clients, runtime, cancelControlLossWatch);
+			void terminateAfterControlLoss(server, clients, runtime, disarmControlLossWatches);
 		}, CONTROL_LOSS_GRACE_MS);
 		controlLossTimer.unref?.();
 	};
@@ -1200,6 +1287,7 @@ async function openChildSocket(bootstrap: ChildBootstrap, runtime: ChildRuntime)
 			cache,
 			() => {
 				ownerConnections++;
+				cancelInitialOwnerDeadline();
 				cancelControlLossWatch();
 			},
 			(authenticated) => {
@@ -1219,6 +1307,12 @@ async function openChildSocket(bootstrap: ChildBootstrap, runtime: ChildRuntime)
 		};
 		const onListening = () => {
 			server.off("error", onError);
+			initialOwnerTimer = setTimeout(() => {
+				initialOwnerTimer = undefined;
+				if (intentionalClose || ownerConnections > 0) return;
+				void terminateAfterControlLoss(server, clients, runtime, disarmControlLossWatches);
+			}, OWNER_ACQUISITION_DEADLINE_MS);
+			initialOwnerTimer.unref?.();
 			resolve();
 		};
 		server.once("error", onError);
@@ -1240,16 +1334,16 @@ async function openChildSocket(bootstrap: ChildBootstrap, runtime: ChildRuntime)
 		socketPath: bootstrap.socketPath,
 		beginIntentionalClose: () => {
 			intentionalClose = true;
-			cancelControlLossWatch();
+			disarmControlLossWatches();
 		},
 	};
 }
 
 /**
- * Orphan self-termination (ADR 0007 §1): the parent's control connection is
- * gone and stayed gone. Preserve the annotated partial result through the
- * runtime, tear the socket down, shut the host (headless exit / TUI pane
- * close) and keep an unref'd failsafe exit for a wedged shutdown.
+ * Orphan self-termination (ADR 0007 §1): the parent never acquired or lost its
+ * authenticated control connection. Preserve the annotated partial result
+ * before awaiting host hooks, then tear down the socket and keep an unref'd
+ * failsafe for a wedged shutdown.
  */
 async function terminateAfterControlLoss(
 	server: Server,
@@ -1259,14 +1353,14 @@ async function terminateAfterControlLoss(
 ): Promise<void> {
 	disarm();
 	console.error(
-		"[pi-teams] parent control socket lost — aborting, preserving the partial result and stopping this child (session-bound lifetime, ADR 0007)",
+		"[pi-teams] parent control connection unavailable — preserving the partial result and stopping this child (session-bound lifetime, ADR 0007)",
 	);
 	const failsafe = setTimeout(() => process.exit(0), CONTROL_LOSS_EXIT_MS);
 	failsafe.unref();
 	try {
 		await runtime.handleControlLoss();
 	} catch {
-		// Preservation is best-effort; the failsafe exit still applies.
+		// The result snapshot is published before host hooks; the failsafe covers any teardown error.
 	}
 	for (const socket of clients) socket.destroy();
 	await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -1484,6 +1578,10 @@ export async function installChildBridgeExtension(pi: ExtensionAPI): Promise<voi
 	let bootstrapPromise: Promise<ChildBootstrap> | undefined;
 	const getBootstrap = () => (bootstrapPromise ??= loadChildBootstrap());
 	const initialBootstrap = await getBootstrap();
+	const taskBoardTeamDir = initialBootstrap.teamDir;
+	const taskBoardMemberName = initialBootstrap.teammateName;
+	const taskBoardMembershipId = initialBootstrap.membershipId;
+	const taskBoardConfigCwd = initialBootstrap.configCwd;
 	if (initialBootstrap.teamDir && initialBootstrap.teamKey && initialBootstrap.teammateName) {
 		pi.registerTool(
 			createChildMailboxTool(
@@ -1491,14 +1589,20 @@ export async function installChildBridgeExtension(pi: ExtensionAPI): Promise<voi
 					teamDir: initialBootstrap.teamDir,
 					teamKey: initialBootstrap.teamKey,
 					self: initialBootstrap.teammateName,
+					onMessage: (direction, id) => bridge?.publishMailboxTrace?.(direction, id),
 					...(initialBootstrap.membershipId !== undefined ? { selfMembershipId: initialBootstrap.membershipId } : {}),
 				}),
 			),
 		);
+		const publication =
+			taskBoardTeamDir && taskBoardMemberName
+				? createNativeTaskPublication({ configCwd: taskBoardConfigCwd, teamDir: taskBoardTeamDir })
+				: undefined;
 		const board = new TaskBoardService({
 			teamDir: initialBootstrap.teamDir,
 			self: initialBootstrap.teammateName,
-			...(initialBootstrap.membershipId !== undefined ? { selfMembershipId: initialBootstrap.membershipId } : {}),
+			...(taskBoardMembershipId !== undefined ? { selfMembershipId: taskBoardMembershipId } : {}),
+			...(publication ? { publication } : {}),
 		});
 		for (const tool of createTeamTaskTools(() => board)) pi.registerTool(tool);
 	}
@@ -1510,11 +1614,14 @@ export async function installChildBridgeExtension(pi: ExtensionAPI): Promise<voi
 		if (bootstrap.promptMode === "replace") return { systemPrompt: additions };
 		return { systemPrompt: [event.systemPrompt, additions].filter((part) => part.length > 0).join("\n\n") };
 	});
+	pi.on("cache_warming_decision", async () =>
+		(await getBootstrap()).disableCacheWarming ? { action: "stop" as const } : undefined,
+	);
 	pi.on("session_start", async (_event, context) => {
 		if (started) return;
 		started = true;
 		const bootstrap = await getBootstrap();
-		const host = createInteractiveHost(pi, context);
+		const host = createInteractiveHost(pi, context, bootstrap.disableCacheWarming === true);
 		bridge = await startChildBridge(bootstrap, host);
 		if (bootstrap.teamDir && bootstrap.teamKey && bootstrap.teammateName) {
 			const activeBridge = bridge;
@@ -1526,6 +1633,7 @@ export async function installChildBridgeExtension(pi: ExtensionAPI): Promise<voi
 				isRunning: () => activeBridge.state().execution === "running",
 				prompt: (text) => activeBridge.startMailboxRun(text),
 				steer: (text) => host.steer(text),
+				onMessage: (direction, id) => bridge?.publishMailboxTrace?.(direction, id),
 			});
 		}
 	});
@@ -1548,7 +1656,11 @@ export async function installChildBridgeExtension(pi: ExtensionAPI): Promise<voi
 	});
 }
 
-function createInteractiveHost(pi: ExtensionAPI, context: ExtensionContext): ChildBridgeHost {
+function createInteractiveHost(
+	pi: ExtensionAPI,
+	context: ExtensionContext,
+	cacheWarmingDisabled = false,
+): ChildBridgeHost {
 	const getFocus = (): NonNullable<ChildState["focus"]> => {
 		const model = context.model;
 		const thinking = model?.reasoning
@@ -1557,10 +1669,16 @@ function createInteractiveHost(pi: ExtensionAPI, context: ExtensionContext): Chi
 				)
 			: (["off"] as const);
 		const contextUsage = context.getContextUsage();
-		const metadata = childSessionMetadata(context.sessionManager.getEntries?.());
+		const sessionManager = context.sessionManager;
+		const metadata = childSessionMetadata(
+			sessionManager.getEntries?.(),
+			sessionManager.getSessionId(),
+			sessionManager.getSessionFile(),
+		);
 		return {
 			cwd: context.cwd,
 			...metadata,
+			...(metadata?.sessionUsage ? { sessionUsage: { ...metadata.sessionUsage, cacheWarmingDisabled } } : {}),
 			...(model
 				? { model: { provider: model.provider, id: model.id, name: model.name, reasoning: model.reasoning } }
 				: {}),

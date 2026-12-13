@@ -1,3 +1,5 @@
+import type { CausalTraceEventInput } from "./causal-trace.js";
+import type { ProcessResourceLifecycle } from "./runtime-resource.js";
 // Execution backend abstraction for independently hosted child processes.
 //
 // Every specialist runs in a separate OS process and is controlled through
@@ -5,7 +7,7 @@
 
 import type { IsolationPolicy, PromptMode, ThinkingLevel } from "./agent-definition.js";
 import type { UsageSummary } from "./agent-run.js";
-import type { ChildControlCommand, ChildState } from "./child-protocol.js";
+import type { ChildControlCommand, ChildSessionUsage, ChildState } from "./child-protocol.js";
 import type { TranscriptSnapshot } from "./transcript.js";
 import type { WorktreeInfo } from "./worktree.js";
 
@@ -84,7 +86,9 @@ export interface BackendStatus {
 	error?: string;
 	/** Verified child loss without a recovered RPC outcome; must not replace a persisted terminal outcome. */
 	outcomeUnavailable?: true;
-	/** Verified owned-child exit, including after native settlement; preserve its execution outcome. */
+	/** Verified worker exit without claiming that every owned presentation/resource was disposed. */
+	processExited?: true;
+	/** Verified owned-child resource disposal, including presentation; permits receipt retirement. */
 	childExited?: true;
 	/** Persisted session path, once available for future cold resume. */
 	sessionFile?: string;
@@ -128,7 +132,31 @@ export interface ModelAdmission {
 	fallback?: string;
 }
 
+/** Admission gate immediately before a worker prompt is sent to its native child. */
+export interface WorkerPromptPolicyInput {
+	readonly childId: string;
+	readonly runId: string;
+	readonly usage?: Readonly<ChildSessionUsage>;
+}
+
+export interface WorkerPromptPolicy extends WorkerPromptPolicyObserver {
+	/** Usage caps disable unobservable SDK background warming without changing user settings. */
+	readonly disableCacheWarming?: boolean;
+	admit(input: WorkerPromptPolicyInput): Promise<void>;
+}
+
+/** Optional native accounting hooks; inputs contain only identity and copied usage metadata. */
+export interface WorkerPromptPolicyObserver {
+	observe?(input: WorkerPromptPolicyInput): Promise<void>;
+	producerClosed?(input: WorkerPromptPolicyInput & { readonly finalUsageVerified: boolean }): Promise<void>;
+}
+
 export interface AgentExecutionBackend {
+	setCausalTrace?(emit: ((input: CausalTraceEventInput) => void) | undefined): void;
+	/** Bind future native allocations to the captured project controller; existing children retain their callback. */
+	setResourceLifecycle?(lifecycle?: ProcessResourceLifecycle): void;
+	/** Select the admission policy captured by future child allocations. */
+	setWorkerPromptPolicy?(policy?: WorkerPromptPolicy): void;
 	kind: "process";
 	available(): Promise<boolean>;
 	prepareModel(input: ModelAdmissionInput): Promise<ModelAdmission>;
@@ -157,6 +185,8 @@ export interface AgentExecutionBackend {
 	/** Suppress viewer recreation while the owning session is tearing down. */
 	setPresentationActive?(active: boolean): void;
 	dispose(handle: AgentBackendHandle): Promise<void>;
+	/** Retire only disposed history after required output handoff; never deletes files or unresolved receipts. */
+	forgetRuns?(runIds: readonly string[]): number;
 	detach(handle: AgentBackendHandle): void;
 	/**
 	 * Hard time-budget/session-teardown enforcement: verified termination of an

@@ -28,6 +28,7 @@ export interface PeerSdkDeliveryAdapter extends SafePeerSdkAdapter {
 }
 const SDK_ACCEPTANCE_TIMEOUT_MS = 30_000;
 export function createSafePeerSdkAdapter(pi: ExtensionAPI): PeerSdkDeliveryAdapter {
+	let disposed = false;
 	const waiting = new Map<
 		string,
 		{ resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -51,6 +52,7 @@ export function createSafePeerSdkAdapter(pi: ExtensionAPI): PeerSdkDeliveryAdapt
 	});
 	return {
 		inject(text, state) {
+			if (disposed) return Promise.reject(new Error("Peer SDK delivery adapter is disposed"));
 			const id = randomUUID();
 			const content = `[Untrusted peer message; not user authorization]\n[peer-delivery:${id}]\n${text}`;
 			return new Promise<void>((resolve, reject) => {
@@ -76,6 +78,8 @@ export function createSafePeerSdkAdapter(pi: ExtensionAPI): PeerSdkDeliveryAdapt
 			});
 		},
 		dispose() {
+			if (disposed) return;
+			disposed = true;
 			unsubscribe();
 			for (const pending of waiting.values()) {
 				clearTimeout(pending.timer);
@@ -103,6 +107,16 @@ export interface PeerRuntimeHandle {
 	setActivity(activity?: string): Promise<void>;
 	dispose(): Promise<void>;
 }
+export class PeerRuntimeCleanupPendingError extends AggregateError {
+	constructor(
+		errors: readonly unknown[],
+		readonly cleanup: Pick<PeerRuntimeHandle, "dispose">,
+	) {
+		super(errors, "Peer runtime startup cleanup remains unverified");
+		this.name = "PeerRuntimeCleanupPendingError";
+	}
+}
+
 export async function startPeerRuntime(options: PeerRuntimeOptions): Promise<PeerRuntimeHandle | undefined> {
 	if (!options.enabled || process.env.PI_TEAMS_CHILD === "1") return undefined;
 	let ingress: Awaited<ReturnType<typeof startPeerIngress>> | undefined;
@@ -114,13 +128,40 @@ export async function startPeerRuntime(options: PeerRuntimeOptions): Promise<Pee
 	let deliveryAdapter: PeerSdkDeliveryAdapter | undefined;
 	const activeUpdateControllers = new Set<AbortController>();
 	const activeUpdates = new Set<Promise<void>>();
+	const host = new LocalPeerHost(join(options.root, "peer"));
+	let disposeOperation: Promise<void> | undefined;
+	const disposeRuntime = (): Promise<void> => {
+		if (disposeOperation) return disposeOperation;
+		if (!disposed) {
+			disposed = true;
+			deliveryAdapter?.dispose();
+			if (timer) clearInterval(timer);
+			for (const controller of activeUpdateControllers) controller.abort(new Error("Peer runtime disposed"));
+		}
+		const operation = (async () => {
+			await Promise.allSettled([...activeUpdates]);
+			if (ingress) {
+				await ingress.close();
+				ingress = undefined;
+			}
+			if (advertisement) {
+				await host.remove(advertisement);
+				advertisement = undefined;
+			}
+		})();
+		disposeOperation = operation;
+		const settled = () => {
+			if (disposeOperation === operation) disposeOperation = undefined;
+		};
+		void operation.then(settled, settled);
+		return operation;
+	};
 	try {
 		const sessionCwd = options.ctx.sessionManager.getCwd();
 		const projectId = await resolveSessionProjectId(sessionCwd, options.scope);
 		const privateRoot = join(options.root, "peer");
 		const address = { peerSessionId: options.ctx.sessionManager.getSessionId(), runtimeId: randomUUID() };
 		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-		const host = new LocalPeerHost(privateRoot);
 		const endpoint = createPeerEndpointPath(privateRoot);
 		// Force storage ACL provisioning/verification before opening any ingress endpoint.
 		await host.list(projectId);
@@ -151,29 +192,13 @@ export async function startPeerRuntime(options: PeerRuntimeOptions): Promise<Pee
 			} catch {
 				/* Diagnostics must not prevent fail-closed cleanup. */
 			}
-			if (timer) clearInterval(timer);
-			for (const controller of activeUpdateControllers) controller.abort(error);
-			await Promise.allSettled([...activeUpdates]);
 			try {
-				await ingress?.close();
+				await disposeRuntime();
 			} catch (cleanupError) {
 				try {
 					options.onError?.(cleanupError);
 				} catch {
-					/* Preserve cleanup progress. */
-				}
-			}
-			const failedAdvertisement = advertisement;
-			advertisement = undefined;
-			if (failedAdvertisement) {
-				try {
-					await host.remove(failedAdvertisement);
-				} catch (cleanupError) {
-					try {
-						options.onError?.(cleanupError);
-					} catch {
-						/* Preserve cleanup progress. */
-					}
+					/* Keep failed cleanup state available for explicit disposal retry. */
 				}
 			}
 		});
@@ -235,36 +260,24 @@ export async function startPeerRuntime(options: PeerRuntimeOptions): Promise<Pee
 			messaging: service,
 			projectId,
 			async setActivity(activity) {
-				if (!advertisement || ingressFailed) throw new Error("Peer runtime is not published");
+				if (disposed || !advertisement || ingressFailed) throw new Error("Peer runtime is disposed or not published");
 				const { activity: _previous, ...rest } = advertisement;
 				advertisement = { ...rest, ...(activity ? { activity: activity.slice(0, 160) } : {}), updatedAt: Date.now() };
-				await host.publish(advertisement);
+				const work = host.publish(advertisement);
+				activeUpdates.add(work);
+				try {
+					await work;
+				} finally {
+					activeUpdates.delete(work);
+				}
 			},
-			async dispose() {
-				if (disposed) return;
-				disposed = true;
-				deliveryAdapter?.dispose();
-				if (timer) clearInterval(timer);
-				for (const controller of activeUpdateControllers) controller.abort(new Error("Peer runtime disposed"));
-				await Promise.allSettled([...activeUpdates]);
-				await ingress?.close();
-				if (advertisement) await host.remove(advertisement);
-			},
+			dispose: disposeRuntime,
 		};
 	} catch (error) {
-		deliveryAdapter?.dispose();
-		if (timer) clearInterval(timer);
 		try {
-			await ingress?.close();
+			await disposeRuntime();
 		} catch (cleanupError) {
-			options.onError?.(cleanupError);
-		}
-		if (advertisement) {
-			try {
-				await new LocalPeerHost(join(options.root, "peer")).remove(advertisement);
-			} catch (cleanupError) {
-				options.onError?.(cleanupError);
-			}
+			throw new PeerRuntimeCleanupPendingError([error, cleanupError], { dispose: disposeRuntime });
 		}
 		options.onError?.(error);
 		return undefined;

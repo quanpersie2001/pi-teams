@@ -2,7 +2,7 @@
 // recoverability, session-switch invalidation, stale-context swallow and the
 // decision audit trail. Manager driven by FakeBackend — no model calls, no Pi.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../../extension-src/pi-teams/app/agent-manager.js";
 import { AgentRegistry } from "../../extension-src/pi-teams/app/agent-registry.js";
 import type {
@@ -10,7 +10,7 @@ import type {
 	DeliveryHost,
 	SessionSnapshot,
 } from "../../extension-src/pi-teams/app/delivery-service.js";
-import { DeliveryService } from "../../extension-src/pi-teams/app/delivery-service.js";
+import { DeliveryService, NotificationNotAcceptedError } from "../../extension-src/pi-teams/app/delivery-service.js";
 import { sanitizeSettings } from "../../extension-src/pi-teams/domain/config.js";
 import type { AgentLifecycleEvent } from "../../extension-src/pi-teams/domain/integration-protocol.js";
 import { isStaleExtensionCtxError } from "../../extension-src/pi-teams/shared/stale-context.js";
@@ -30,6 +30,7 @@ async function makeFixture(
 		initialSession?: SessionSnapshot;
 		/** Throw from sendNotification (e.g. stale ctx). */
 		sendError?: Error;
+		onSend?: () => void;
 		holdMs?: number;
 		groupTimeoutMs?: number;
 		stragglerTimeoutMs?: number;
@@ -58,6 +59,7 @@ async function makeFixture(
 	const sessionState: SessionSnapshot = { ...(options.initialSession ?? { sessionId: "session-a" }) };
 	const host: DeliveryHost = {
 		sendNotification(notification) {
+			options.onSend?.();
 			if (options.sendError) throw options.sendError;
 			notifications.push(notification);
 		},
@@ -372,6 +374,123 @@ describe("DeliveryService", () => {
 		expect(fixture.notifications).toHaveLength(0);
 		expect(fixture.service.getDecisionLog()[0]?.reason).toBe("stale-ctx-swallowed");
 		expect(fixture.manager.get(id)?.status).toBe("completed");
+	});
+
+	it("retries only a transport-proven pre-acceptance rejection", async () => {
+		let attempts = 0;
+		const fixture = await makeFixture({
+			onSend: () => {
+				if (++attempts === 1) throw new NotificationNotAcceptedError();
+			},
+		});
+		const id = await spawnBackground(fixture.manager);
+		await settle(20);
+		fixture.backend.complete(id, "retryable result");
+		await waitFor(() => fixture.notifications.length === 1);
+		expect(attempts).toBe(2);
+		expect(fixture.service.getDecisionLog().map((entry) => entry.reason)).toEqual([
+			"retry-scheduled:not-accepted",
+			"delivered",
+		]);
+		fixture.service.dispose();
+	});
+
+	it("does not replay an ambiguous transport failure after possible acceptance", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		let attempts = 0;
+		const fixture = await makeFixture({
+			onSend: () => {
+				attempts++;
+				throw new Error("host may already have queued this notification");
+			},
+		});
+		try {
+			const id = await spawnBackground(fixture.manager);
+			await settle(20);
+			fixture.backend.complete(id, "durable outcome survives");
+			await delay(400);
+			expect(attempts).toBe(1);
+			expect(fixture.service.getDecisionLog().at(-1)?.reason).toBe("send-failed");
+			expect(await fixture.manager.getResult(id)).toContain("durable outcome survives");
+		} finally {
+			fixture.service.dispose();
+			warn.mockRestore();
+		}
+	});
+
+	it("bounds retries when the transport keeps rejecting before acceptance", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		let attempts = 0;
+		const fixture = await makeFixture({
+			onSend: () => {
+				attempts++;
+				throw new NotificationNotAcceptedError();
+			},
+		});
+		try {
+			const id = await spawnBackground(fixture.manager);
+			await settle(20);
+			fixture.backend.complete(id, "still retrievable");
+			await waitFor(() => fixture.service.getDecisionLog().at(-1)?.reason === "retry-exhausted");
+			expect(attempts).toBe(3);
+			expect(fixture.notifications).toHaveLength(0);
+			expect(await fixture.manager.getResult(id)).toContain("still retrievable");
+		} finally {
+			fixture.service.dispose();
+			warn.mockRestore();
+		}
+	});
+
+	it.each(["consumed", "branch-moved"])("rechecks %s before retry", async (change) => {
+		let attempts = 0;
+		const fixture = await makeFixture({
+			initialSession: { sessionId: "session-a", leafId: "leaf-1", branchIds: ["leaf-1"] },
+			onSend: () => {
+				attempts++;
+				throw new NotificationNotAcceptedError();
+			},
+		});
+		try {
+			const id = await spawnBackground(fixture.manager, {
+				parentSession: { sessionId: "session-a", leafId: "leaf-1" },
+			});
+			await settle(20);
+			fixture.backend.complete(id, "guarded retry");
+			await waitFor(() => fixture.service.getDecisionLog().length > 0);
+			if (change === "consumed") await fixture.manager.getResult(id);
+			else fixture.session.branchIds = ["leaf-2"];
+			await waitFor(() => fixture.service.getDecisionLog().length === 2);
+			expect(attempts).toBe(1);
+			expect(fixture.service.getDecisionLog().at(-1)?.reason).toBe(
+				change === "consumed" ? "result-consumed-inline" : "guard-refused:branch-moved",
+			);
+		} finally {
+			fixture.service.dispose();
+		}
+	});
+
+	it.each(["switch", "clear", "dispose"])("cancels pending retries on %s", async (action) => {
+		let attempts = 0;
+		const fixture = await makeFixture({
+			onSend: () => {
+				attempts++;
+				throw new NotificationNotAcceptedError();
+			},
+		});
+		try {
+			const id = await spawnBackground(fixture.manager);
+			await settle(20);
+			fixture.backend.complete(id, "cancelled retry");
+			await waitFor(() => fixture.service.getDecisionLog().length > 0);
+			if (action === "switch") fixture.service.handleSessionSwitch();
+			else if (action === "clear") fixture.service.clearPending();
+			else fixture.service.dispose();
+			await delay(150);
+			expect(attempts).toBe(1);
+			expect(fixture.notifications).toHaveLength(0);
+		} finally {
+			fixture.service.dispose();
+		}
 	});
 
 	it("degrades to permissive when the host cannot read a session at all (headless)", async () => {

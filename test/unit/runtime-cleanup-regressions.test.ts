@@ -74,7 +74,7 @@ async function nativeRaceHarness() {
 				pid: 12345,
 				execution: "running",
 				currentRunId: "race",
-				transcript: { items: [], cursor: 0 },
+				transcript: { items: [], cursor: 0, offset: 0, truncated: false },
 				seq: 1,
 			};
 			return { kind: "headless", childId: spec.childId, pid: 12345 };
@@ -98,7 +98,7 @@ async function nativeRaceHarness() {
 		description: "test",
 		prompt: "work",
 		systemPrompt: "",
-		promptMode: "text",
+		promptMode: "append",
 		cwd,
 		configCwd: cwd,
 		background: true,
@@ -255,7 +255,7 @@ it.each(["recover", "native-refused", "viewer-refused", "both-exited"])(
 			childId: "owned",
 			pid: 12345,
 			execution: "idle",
-			transcript: { items: [], cursor: 0 },
+			transcript: { items: [], cursor: 0, offset: 0, truncated: false },
 			seq: 1,
 		});
 		const backend = new ProcessAgentExecutionBackend({ launchers: [native, viewer] });
@@ -274,7 +274,9 @@ it.each(["recover", "native-refused", "viewer-refused", "both-exited"])(
 			expect(native.terminate).toHaveBeenCalledExactlyOnceWith(recoveredNative);
 			expect(viewer.terminate).toHaveBeenCalledExactlyOnceWith(recoveredViewer);
 		} else {
-			expect(native.terminate).not.toHaveBeenCalled();
+			// Refusing a viewer does not revoke independently recovered worker ownership.
+			if (mode === "viewer-refused") expect(native.terminate).toHaveBeenCalledExactlyOnceWith(recoveredNative);
+			else expect(native.terminate).not.toHaveBeenCalled();
 			expect(viewer.terminate).not.toHaveBeenCalled();
 		}
 		expect(receipt.launcher).toEqual(nativeHandle);
@@ -336,22 +338,28 @@ it("recovers an actual tmux producer's serialized partial viewer through backend
 		throw new Error("missing partial viewer receipt");
 	const partial = JSON.parse(JSON.stringify(failure.handle));
 	expect(partial.pid).toBeUndefined();
+	let nativeExited = false;
 	const native: ProcessLauncher = {
 		kind: "headless",
 		available: async () => true,
 		launch: async () => {
 			throw new Error("unused");
 		},
-		alive: async () => true,
-		terminate: vi.fn(async () => {}),
-		cleanupExited: async () => false,
+		alive: async () => !nativeExited,
+		terminate: vi.fn(async () => {
+			nativeExited = true;
+		}),
+		cleanupExited: async () => nativeExited,
 	};
-	vi.spyOn(ChildRpcClient.prototype, "connect").mockResolvedValue({
-		childId: "owned",
-		pid: 12345,
-		execution: "idle",
-		transcript: { items: [], cursor: 0 },
-		seq: 1,
+	vi.spyOn(ChildRpcClient.prototype, "connect").mockImplementation(async () => {
+		if (nativeExited) throw new Error("Original native worker exited");
+		return {
+			childId: "owned",
+			pid: 12345,
+			execution: "idle" as const,
+			transcript: { items: [], cursor: 0, offset: 0, truncated: false },
+			seq: 1,
+		};
 	});
 	const backend = new ProcessAgentExecutionBackend({ launchers: [native, viewer] });
 	const receipt: SerializableBackendHandle = {
@@ -367,7 +375,8 @@ it("recovers an actual tmux producer's serialized partial viewer through backend
 	foreign = true;
 	expect(await backend.disposePersisted(receipt)).toBe(false);
 	expect(killed).toEqual([]);
-	expect(native.terminate).not.toHaveBeenCalled();
+	expect(native.terminate).toHaveBeenCalledExactlyOnceWith(receipt.launcher);
+	expect(nativeExited).toBe(true);
 	expect(receipt.viewer?.pid).toBeUndefined();
 	foreign = false;
 	expect(await backend.disposePersisted(receipt)).toBe(true);

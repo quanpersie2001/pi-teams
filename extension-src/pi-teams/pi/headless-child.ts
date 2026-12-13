@@ -12,6 +12,7 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 	DefaultResourceLoader,
+	type ExtensionFactory,
 	getAgentDir,
 	InteractiveMode,
 	ModelRuntime,
@@ -33,10 +34,16 @@ import {
 import { type ChildMailboxHandle, createChildMailboxTool, watchChildMailbox } from "./child-mailbox.js";
 import { deriveViewerToken } from "./child-rpc-auth.js";
 import { childSessionMetadata } from "./child-session-stats.js";
+import { createNativeTaskPublication } from "./native-task-publication.js";
 import { createTeamTaskTools } from "./team-task-tools.js";
 import { supportsTeammateStyleColor, syncTeammateStyleColor } from "./teammate-style-color.js";
 
 const CHILD_ENV = "PI_TEAMS_CHILD";
+
+/** In-memory policy only: do not mutate the operator's SDK cache-warming settings. */
+export const budgetCacheWarmingExtension: ExtensionFactory = (pi) => {
+	pi.on("cache_warming_decision", () => ({ action: "stop" }));
+};
 
 export interface HeadlessChildOptions {
 	/** Optional canonical native model/auth runtime, primarily for provider fixtures. */
@@ -209,9 +216,11 @@ async function createRuntime(bootstrap: ChildBootstrap, options: HeadlessChildOp
 			throw error;
 		}
 	}
+	const extensionFactories: ExtensionFactory[] = nativeExtension ? [nativeExtension] : [];
+	if (bootstrap.disableCacheWarming) extensionFactories.push(budgetCacheWarmingExtension);
 	const childExtensionOptions = {
 		noExtensions: true,
-		...(nativeExtension ? { extensionFactories: [nativeExtension] } : {}),
+		...(extensionFactories.length > 0 ? { extensionFactories } : {}),
 		...(styleExtensionPaths.length > 0 ? { additionalExtensionPaths: styleExtensionPaths } : {}),
 	};
 	const resourceLoader = new DefaultResourceLoader({
@@ -238,15 +247,24 @@ async function createRuntime(bootstrap: ChildBootstrap, options: HeadlessChildOp
 					teamDir: bootstrap.teamDir,
 					teamKey: bootstrap.teamKey,
 					self: bootstrap.teammateName,
+					onMessage: (direction, id) => bridge?.publishMailboxTrace?.(direction, id),
 					...(bootstrap.membershipId !== undefined ? { selfMembershipId: bootstrap.membershipId } : {}),
 				})
 			: undefined;
+	const taskBoardTeamDir = bootstrap.teamDir;
+	const taskBoardMemberName = bootstrap.teammateName;
+	const taskBoardMembershipId = bootstrap.membershipId;
+	const taskBoardPublication =
+		taskBoardTeamDir && taskBoardMemberName
+			? createNativeTaskPublication({ configCwd: bootstrap.configCwd, teamDir: taskBoardTeamDir })
+			: undefined;
 	const taskBoard =
-		bootstrap.teamDir && bootstrap.teammateName
+		taskBoardTeamDir && taskBoardMemberName
 			? new TaskBoardService({
-					teamDir: bootstrap.teamDir,
-					self: bootstrap.teammateName,
-					...(bootstrap.membershipId !== undefined ? { selfMembershipId: bootstrap.membershipId } : {}),
+					teamDir: taskBoardTeamDir,
+					self: taskBoardMemberName,
+					...(taskBoardMembershipId !== undefined ? { selfMembershipId: taskBoardMembershipId } : {}),
+					...(taskBoardPublication ? { publication: taskBoardPublication } : {}),
 				})
 			: undefined;
 	const customTools =
@@ -403,7 +421,11 @@ async function createRuntime(bootstrap: ChildBootstrap, options: HeadlessChildOp
 			}),
 		getFocus: () => {
 			const context = session.getContextUsage();
-			const metadata = childSessionMetadata(session.sessionManager.getEntries());
+			const metadata = childSessionMetadata(
+				session.sessionManager.getEntries(),
+				session.sessionManager.getSessionId(),
+				session.sessionManager.getSessionFile(),
+			);
 			const selected = session.model;
 			const models = modelRuntime.getAvailableSnapshot().map((entry) => ({
 				provider: entry.provider,
@@ -433,6 +455,9 @@ async function createRuntime(bootstrap: ChildBootstrap, options: HeadlessChildOp
 						}
 					: {}),
 				...metadata,
+				...(metadata?.sessionUsage
+					? { sessionUsage: { ...metadata.sessionUsage, cacheWarmingDisabled: bootstrap.disableCacheWarming === true } }
+					: {}),
 				capabilities: {
 					models,
 					thinking: session.getAvailableThinkingLevels(),
@@ -535,6 +560,7 @@ async function createRuntime(bootstrap: ChildBootstrap, options: HeadlessChildOp
 				isRunning: () => activeBridge.state().execution === "running",
 				prompt: (text) => activeBridge.startMailboxRun(text),
 				steer: (text) => host.steer(text),
+				onMessage: (direction, id) => activeBridge.publishMailboxTrace?.(direction, id),
 			});
 		}
 		if (interactiveMode) {

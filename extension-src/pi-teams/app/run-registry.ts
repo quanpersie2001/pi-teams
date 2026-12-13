@@ -8,6 +8,7 @@ import type { AgentRun, AgentRunStatus, UsageSummary } from "../domain/agent-run
 import type { AgentBackendHandle } from "../domain/backend.js";
 import type { AgentOwner, DeliveryPolicy, ParentSessionRef } from "../domain/delivery.js";
 import type { LauncherHandle } from "../domain/process-launcher.js";
+import type { ProcessResourceLifecycleContext, ProcessResourceObservation } from "../domain/runtime-resource.js";
 import type { WorktreeResult } from "../domain/worktree.js";
 
 /** Durable identity used for active-run persistence and identity-checked disposal. */
@@ -18,6 +19,14 @@ export interface SerializableBackendHandle {
 	token: string;
 	runDir: string;
 	launcher: LauncherHandle;
+	/** Recovery metadata only; cold disposal must not infer control-flow/OS proof from it. */
+	preChild?: {
+		version: 1;
+		context: ProcessResourceLifecycleContext;
+		launchInvoked: boolean;
+		observationRequired: boolean;
+		observation?: Exclude<ProcessResourceObservation, { kind: "run-index" | "run-index-closed" }>;
+	};
 	/** Separate presentation pane; never the execution authority. */
 	viewer?: LauncherHandle;
 	sessionFile?: string;
@@ -41,6 +50,12 @@ export interface AgentRegistryEntry {
 	teammateName?: string;
 	/** Exact membership incarnation; legacy records may omit it. */
 	membershipId?: string;
+	/**
+	 * Frozen native emitter identity. A valid marker is a nonempty exact string
+	 * of at most 256 characters with no edge whitespace or control characters;
+	 * absent or malformed legacy values grant no native write authority.
+	 */
+	nativeWriterId?: string;
 	/** Effective teammate identity color, normalized to lowercase #RRGGBB. */
 	teammateColor?: string;
 	status: AgentRunStatus;
@@ -107,12 +122,67 @@ export interface CompletedRunHistoryEntry extends Omit<AgentRegistryEntry, "hand
 	completedAt: number;
 }
 
+export type TerminalRunPruneSource = "registry" | "history";
+
+/** Snapshot rows must still match exactly when a terminal prune is attempted. */
+export interface TerminalRunPruneExpectations {
+	registry: readonly AgentRegistryEntry[];
+	history: readonly CompletedRunHistoryEntry[];
+}
+
+/** External cleanup/handoff proof; this callback must be synchronous and read-only. */
+export type TerminalRunPruneVerifier = (entry: AgentRegistryEntry, source: TerminalRunPruneSource) => boolean;
+
+export interface TerminalRunPruneResult {
+	registry: string[];
+	history: string[];
+}
+
+/** Exact id+owner identity for one row emitted by the current manager. */
+export interface ManagedRegistryRowIdentity {
+	id: string;
+	owner: AgentOwner;
+}
+
 /** Durable state adapter; registry writers preserve incompatible raw rows. */
 export interface SubagentRunStore {
 	readRegistry(): PersistedRegistryEntry[];
 	writeRegistry(entries: readonly PersistedRegistryEntry[]): void;
+	/**
+	 * Persist a registry snapshot. With `managedRows` omitted, the filesystem
+	 * adapter retains legacy conversation-owner scope for unmarked rows only;
+	 * this compatibility mode is not native writer authority. With the third
+	 * argument present (including `[]`), it is strict native mode: `sessionId`
+	 * is the writer ID, and each incoming/removable row must have that exact
+	 * nativeWriterId plus an exact granted id+owner identity. Both modes merge
+	 * latest disk state and preserve native-marked rows from legacy writes.
+	 * Optional for legacy adapters without cross-process atomic guarantees.
+	 */
+	writeOwnedRegistry?(
+		sessionId: string,
+		entries: readonly PersistedRegistryEntry[],
+		managedRows?: readonly ManagedRegistryRowIdentity[],
+	): void;
 	readHistory(): CompletedRunHistoryEntry[];
 	recordCompleted(entry: CompletedRunHistoryEntry): void;
+	/** A durable retirement fence is not a historical/resumable outcome. */
+	isRetiredRun?(runId: string): boolean;
+	/** Raw reference inventory for cleanup; unlike public history, this must preserve opaque/retired leftovers. */
+	readReferenceSnapshot?(): { registry: readonly PersistedRegistryEntry[]; history: readonly PersistedRegistryEntry[] };
+	/** Requires separate positive disposal/handoff/reference authority, never only owner or writer stamp. */
+	retirePrivateReferences?(
+		writerId: string,
+		identities: readonly ManagedRegistryRowIdentity[],
+		expected: TerminalRunPruneExpectations,
+		verify: (identity: ManagedRegistryRowIdentity) => boolean,
+	): readonly string[];
+	/** Prune exact, verified terminal rows by ID only; never accepts filesystem paths. */
+	pruneVerifiedTerminalRuns?(
+		sessionId: string,
+		allowedRunIds: readonly string[],
+		expected: TerminalRunPruneExpectations,
+		verify: TerminalRunPruneVerifier,
+	): TerminalRunPruneResult;
 }
 
 /** Process backend handle serialization and guarded stale-receipt disposal. */
@@ -224,12 +294,28 @@ export function toHistoryEntry(
 	};
 }
 
+/** True for the bounded, exact native writer marker accepted by the registry format. */
+export function isValidNativeWriterId(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= 256 &&
+		value.trim() === value &&
+		!/\p{Cc}/u.test(value)
+	);
+}
+
 /** Convert a parsed row to a process entry or a raw, non-adoptable record. */
 export function coerceRegistryEntry(raw: unknown): PersistedRegistryEntry {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
 		return { kind: "incompatible", raw, reason: "registry row is not an object" };
 	}
 	const candidate = raw as Record<string, unknown>;
+	// Current rows are unversioned. Never adopt an explicitly different schema.
+	if (Object.hasOwn(candidate, "schemaVersion") || Object.hasOwn(candidate, "version"))
+		return { kind: "incompatible", raw, reason: "registry row has an unsupported explicit version" };
+	if (Object.hasOwn(candidate, "nativeWriterId") && !isValidNativeWriterId(candidate.nativeWriterId))
+		return { kind: "incompatible", raw, reason: "registry row has an invalid native writer marker" };
 	if (
 		candidate.backend !== "process" ||
 		typeof candidate.id !== "string" ||

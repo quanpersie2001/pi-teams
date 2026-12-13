@@ -1,3 +1,4 @@
+import type { SessionCausalTrace } from "./session-causal-trace.js";
 // TeamService — session-scoped team lifecycle (ADR 0007 §2, roadmap T2).
 //
 // App-layer orchestration over an injected TeamStore port; the fs-backed
@@ -31,6 +32,7 @@ export interface TeamStore {
 export type PendingMailboxDiscardReason = "release" | "shutdown" | "fresh" | "context-reset";
 
 export interface TeamServiceOptions {
+	causalTrace?: SessionCausalTrace;
 	sessionId: string;
 	store: TeamStore;
 	now?: () => number;
@@ -40,6 +42,7 @@ export interface TeamServiceOptions {
 
 export class TeamService {
 	private roster: TeamRoster | undefined;
+	private readonly causalTrace: SessionCausalTrace | undefined;
 	private readonly sessionId: string;
 	private readonly store: TeamStore;
 	private readonly now: () => number;
@@ -50,6 +53,7 @@ export class TeamService {
 
 	constructor(options: TeamServiceOptions) {
 		this.sessionId = options.sessionId;
+		this.causalTrace = options.causalTrace;
 		this.store = options.store;
 		this.now = options.now ?? (() => Date.now());
 		this.warn = options.warn ?? ((message) => console.warn(`[pi-teams] ${message}`));
@@ -231,6 +235,8 @@ export class TeamService {
 		if (!this.roster) return;
 		const member = this.roster.members.find((candidate) => candidate.name === name);
 		if (!member || (membershipId !== undefined && member.membershipId !== membershipId)) return;
+		if (member.availability === availability && member.recoveryError === recoveryError) return;
+		const previous = this.roster;
 		this.roster = {
 			...this.roster,
 			members: this.roster.members.map((candidate) => {
@@ -241,7 +247,7 @@ export class TeamService {
 				return next;
 			}),
 		};
-		this.persist();
+		if (!this.persist()) this.roster = previous;
 	}
 
 	setRecoveryFence(
@@ -328,6 +334,7 @@ export class TeamService {
 		if (!this.roster) return false;
 		try {
 			this.store.writeRoster(this.roster);
+			this.causalTrace?.roster(this.roster);
 			return true;
 		} catch (error) {
 			this.warn(

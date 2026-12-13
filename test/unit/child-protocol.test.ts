@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
 	assertChildState,
+	CHILD_RUN_INDEX_MAX_IDS,
 	ChildProtocolError,
 	type ChildState,
 	decodeChildFrame,
 	encodeChildFrame,
 	parseChildRequest,
+	parseChildRunIndexFinality,
 } from "../../extension-src/pi-teams/domain/child-protocol.js";
 import { boundedToolResult } from "../../extension-src/pi-teams/domain/transcript.js";
 import { childSessionMetadata } from "../../extension-src/pi-teams/pi/child-session-stats.js";
@@ -47,6 +49,44 @@ describe("child protocol framing", () => {
 		});
 		expect(() => parseChildRequest({ id: "q2", method: "spawn", params: {} })).toThrowError(ChildProtocolError);
 		expect(() => parseChildRequest({ id: "q3", method: "state", params: [] })).toThrowError(ChildProtocolError);
+		expect(parseChildRequest({ id: "q4", method: "quiesce_run_index", params: {} }).method).toBe("quiesce_run_index");
+	});
+
+	it("strictly parses and freezes authenticated child run-index finality", () => {
+		const source = {
+			version: 1,
+			childId: "child-a",
+			pid: process.pid,
+			finalSeq: 4,
+			state: "complete",
+			runIds: ["run-a", "run-b"],
+		};
+		const finality = parseChildRunIndexFinality(source, "child-a");
+		source.runIds.push("later-mutation");
+		expect(finality.runIds).toEqual(["run-a", "run-b"]);
+		expect(Object.isFrozen(finality)).toBe(true);
+		expect(Object.isFrozen(finality.runIds)).toBe(true);
+		expect(() => parseChildRunIndexFinality({ ...source, childId: "child-b" }, "child-a")).toThrow(/identity/);
+		expect(() => parseChildRunIndexFinality({ ...source, runIds: ["run-a", "run-a"] }, "child-a")).toThrow(/sorted/);
+		expect(() => parseChildRunIndexFinality({ ...source, runIds: ["run-b", "run-a"] }, "child-a")).toThrow(/sorted/);
+		expect(() =>
+			parseChildRunIndexFinality(
+				{ ...source, runIds: Array.from({ length: CHILD_RUN_INDEX_MAX_IDS + 1 }, (_, i) => `r${i}`) },
+				"child-a",
+			),
+		).toThrow(/too many/);
+		expect(() => parseChildRunIndexFinality({ ...source, pid: 0 }, "child-a")).toThrow(/pid/);
+		expect(() => parseChildRunIndexFinality({ ...source, finalSeq: -1 }, "child-a")).toThrow(/sequence/);
+		expect(() => parseChildRunIndexFinality({ ...source, extra: true }, "child-a")).toThrow(/unexpected/);
+		expect(
+			parseChildRunIndexFinality(
+				{ ...source, state: "incomplete", reason: "run_id_overflow", runIds: ["run-a", "run-b"] },
+				"child-a",
+			).state,
+		).toBe("incomplete");
+		expect(() => parseChildRunIndexFinality({ ...source, state: "incomplete" }, "child-a")).toThrowError(
+			ChildProtocolError,
+		);
 	});
 });
 
@@ -110,6 +150,30 @@ describe("child state validation", () => {
 				),
 			).toThrowError(ChildProtocolError);
 		}
+	});
+
+	it("validates additive native budget identity/coverage while accepting legacy absence", () => {
+		const usage = { scope: "session", inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+		const withUsage = (value: unknown) => ({
+			...validState,
+			focus: {
+				cwd: "/child",
+				thinking: "off",
+				sessionUsage: value,
+				capabilities: { models: [], thinking: ["off"], commands: [] },
+			},
+		});
+		expect(() => assertChildState(withUsage(usage), "child-a")).not.toThrow();
+		expect(() =>
+			assertChildState(withUsage({ ...usage, sourceId: `native:${"a".repeat(64)}`, tokensComplete: true }), "child-a"),
+		).not.toThrow();
+		for (const invalid of [
+			{ sourceId: "/private/path" },
+			{ sourceId: "native:short" },
+			{ tokensComplete: "yes" },
+			{ tokensComplete: true, inputTokens: 1.5 },
+		])
+			expect(() => assertChildState(withUsage({ ...usage, ...invalid }), "child-a")).toThrow(ChildProtocolError);
 	});
 
 	it("validates focus capabilities and streamed transcript identity", () => {

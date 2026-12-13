@@ -7,12 +7,17 @@ import {
 	type ChildControlCommand,
 	type ChildEvent,
 	ChildProtocolError,
+	type ChildRunIndexFinality,
 	type ChildState,
 	decodeChildFrame,
 	encodeChildFrame,
 	isChildEvent,
 	isRecord,
+	parseChildRunIndexFinality,
 } from "../domain/child-protocol.js";
+
+export const CHILD_RUN_INDEX_DEFAULT_TIMEOUT_MS = 250;
+export const CHILD_RUN_INDEX_MAX_TIMEOUT_MS = 1_000;
 
 export interface ChildRpcClientOptions {
 	socketPath: string;
@@ -45,6 +50,7 @@ export class ChildRpcClient {
 	private connectPromise: Promise<ChildState> | undefined;
 	private cancelConnect: (() => void) | undefined;
 	private connected = false;
+	private childPid: number | undefined;
 	private lastSeq = 0;
 	private generation = 0;
 
@@ -138,6 +144,46 @@ export class ChildRpcClient {
 		await this.call("shutdown", {});
 	}
 
+	quiesceRunIndex(timeoutMs = CHILD_RUN_INDEX_DEFAULT_TIMEOUT_MS): Promise<ChildRunIndexFinality> {
+		if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CHILD_RUN_INDEX_MAX_TIMEOUT_MS) {
+			return Promise.reject(
+				new ChildProtocolError(
+					"invalid_timeout",
+					`quiesceRunIndex timeoutMs must be an integer between 1 and ${CHILD_RUN_INDEX_MAX_TIMEOUT_MS}`,
+				),
+			);
+		}
+		return this.call("quiesce_run_index", {}, undefined, timeoutMs)
+			.catch((error: unknown) => {
+				if (error instanceof ChildProtocolError && error.code === "unknown_method") {
+					throw new ChildProtocolError(
+						"unsupported_method",
+						"Child does not support the quiesce_run_index allocation-finality RPC",
+					);
+				}
+				if (
+					error instanceof ChildProtocolError &&
+					(error.code === "disconnected" || error.code === "connection_failed")
+				) {
+					throw new ChildProtocolError(
+						"run_index_unavailable",
+						"Child did not acknowledge quiesce_run_index; it may be a legacy child without allocation-finality support",
+					);
+				}
+				throw error;
+			})
+			.then((reply) => {
+				const finality = parseChildRunIndexFinality(reply, this.childId);
+				if (this.childPid !== undefined && finality.pid !== this.childPid) {
+					throw new ChildProtocolError(
+						"identity_mismatch",
+						"Child run-index pid does not match the originally connected child",
+					);
+				}
+				return finality;
+			});
+	}
+
 	subscribe(listener: (event: ChildEvent) => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -216,6 +262,13 @@ export class ChildRpcClient {
 				})
 					.then((reply) => {
 						const state = this.readStateEnvelope(reply);
+						if (this.childPid !== undefined && state.pid !== this.childPid) {
+							throw new ChildProtocolError(
+								"identity_mismatch",
+								"Child handshake pid does not match the originally connected child",
+							);
+						}
+						this.childPid ??= state.pid;
 						if (generation !== this.generation)
 							throw new ChildProtocolError("disconnected", "Child RPC connection was cancelled");
 						settled = true;
@@ -257,11 +310,16 @@ export class ChildRpcClient {
 		});
 	}
 
-	private async call(method: string, params: Record<string, unknown>, requestId?: string): Promise<unknown> {
+	private async call(
+		method: string,
+		params: Record<string, unknown>,
+		requestId?: string,
+		timeoutMs?: number,
+	): Promise<unknown> {
 		const socket = this.socket;
 		if (!this.connected || !socket || socket.destroyed)
 			throw new ChildProtocolError("disconnected", "Child RPC client is not connected");
-		return this.writeRequest(socket, method, params, requestId);
+		return this.writeRequest(socket, method, params, requestId, timeoutMs);
 	}
 
 	private writeRequest(
@@ -269,6 +327,7 @@ export class ChildRpcClient {
 		method: string,
 		params: Record<string, unknown>,
 		requestId?: string,
+		timeoutMs?: number,
 	): Promise<unknown> {
 		const id = requestId ?? randomUUID();
 		const frame = encodeChildFrame({ id, method, params });
@@ -278,7 +337,7 @@ export class ChildRpcClient {
 					this.pending.delete(id);
 					reject(new ChildProtocolError("request_timeout", `Child RPC ${method} request timed out`));
 				},
-				Math.max(this.connectTimeoutMs * 4, 20_000),
+				timeoutMs ?? Math.max(this.connectTimeoutMs * 4, 20_000),
 			);
 			timer.unref();
 			this.pending.set(id, { resolve, reject, timer });

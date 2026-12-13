@@ -1,3 +1,4 @@
+import type { SessionCausalTrace } from "./session-causal-trace.js";
 // MailboxService — peer mailboxes (ADR 0007 §3, roadmap T3).
 //
 // Every participant (teammates + `lead`) has a directory
@@ -16,6 +17,8 @@ import { signMessage, verifyMessageSignature } from "../shared/hmac.js";
 import { withMailboxMutationLock } from "./mailbox-lock.js";
 
 export interface MailboxServiceOptions {
+	causalTrace?: SessionCausalTrace;
+	onMessage?: (direction: "sent" | "received", id: string) => void;
 	teamDir: string;
 	/** Per-team HMAC key (generated with the roster, distributed via bootstrap). */
 	teamKey: string;
@@ -24,6 +27,7 @@ export interface MailboxServiceOptions {
 	selfMembershipId?: string;
 	now?: () => number;
 	warn?: (message: string) => void;
+	assertWritable?: () => void;
 }
 
 /** One delivery attempt outcome for the send tool surface. */
@@ -32,14 +36,20 @@ export type MailboxSendResult = { delivered: true; id: string } | { delivered: f
 export class MailboxService {
 	readonly teamDir: string;
 	readonly inboxDir: string;
+	private readonly onMessage: MailboxServiceOptions["onMessage"];
+	private readonly causalTrace: SessionCausalTrace | undefined;
 	private readonly teamKey: string;
 	private readonly self: string;
 	private readonly selfMembershipId: string | undefined;
 	private readonly now: () => number;
 	private readonly warn: (message: string) => void;
+	private readonly assertWritable: (() => void) | undefined;
 
 	constructor(options: MailboxServiceOptions) {
 		if (!isMailboxAddress(options.self)) throw new Error("invalid mailbox participant address");
+		this.assertWritable = options.assertWritable;
+		this.causalTrace = options.causalTrace;
+		this.onMessage = options.onMessage;
 		this.teamDir = options.teamDir;
 		this.inboxDir = join(options.teamDir, "inboxes", options.self);
 		this.teamKey = options.teamKey;
@@ -60,6 +70,11 @@ export class MailboxService {
 	 * recipient's watcher observes the rename and consumes the entry.
 	 */
 	send(target: string, text: string, expectedMembershipId?: string): MailboxSendResult {
+		try {
+			this.assertWritable?.();
+		} catch (error) {
+			return { delivered: false, error: error instanceof Error ? error.message : String(error) };
+		}
 		if (!isMailboxAddress(target)) return { delivered: false, error: "invalid recipient address" };
 		if (text.length === 0 || text.length > MAILBOX_TEXT_MAX_CHARS)
 			return { delivered: false, error: `message text must be 1–${MAILBOX_TEXT_MAX_CHARS} characters` };
@@ -108,6 +123,7 @@ export class MailboxService {
 				mkdirSync(mailbox, { recursive: true, mode: 0o700 });
 				writeFileSync(temp, JSON.stringify(message), { flag: "wx", mode: 0o600 });
 				renameSync(temp, file);
+				this.traceMessage("sent", message.id);
 				return { delivered: true as const, id: message.id };
 			} catch (error) {
 				try {
@@ -127,6 +143,7 @@ export class MailboxService {
 		participant: string,
 		reason: "release" | "shutdown" | "fresh" | "context-reset" = "context-reset",
 	): Promise<void> {
+		this.assertWritable?.();
 		if (!isMailboxAddress(participant)) throw new Error("invalid mailbox participant address");
 		const mailbox = this.mailboxOf(participant);
 		const result = withMailboxMutationLock(this.teamDir, () => {
@@ -155,6 +172,7 @@ export class MailboxService {
 	 * are quarantined (`quarantine/` sibling directory) and never delivered.
 	 */
 	receive(limit = 16): MailboxMessage[] {
+		this.assertWritable?.();
 		const messages: MailboxMessage[] = [];
 		let entries: string[] = [];
 		try {
@@ -191,6 +209,7 @@ export class MailboxService {
 
 	/** Remove a consumed entry; missing files are already consumed. */
 	consume(message: MailboxMessage): void {
+		this.assertWritable?.();
 		const entries = (() => {
 			try {
 				return readdirSync(this.inboxDir).filter((name) => name.endsWith(".json"));
@@ -198,6 +217,7 @@ export class MailboxService {
 				return [];
 			}
 		})();
+		let consumed = false;
 		for (const entry of entries) {
 			try {
 				const candidate = parseMailboxMessage(JSON.parse(readFileSync(join(this.inboxDir, entry), "utf8")));
@@ -206,11 +226,26 @@ export class MailboxService {
 					candidate.to === this.self &&
 					verifyMessageSignature(this.teamKey, candidate, candidate.hmac) &&
 					candidate.hmac === message.hmac
-				)
+				) {
 					unlinkSync(join(this.inboxDir, entry));
+					consumed = true;
+				}
 			} catch {
 				// A vanished/racy entry is already consumed.
 			}
+		}
+		if (consumed) this.traceMessage("received", message.id);
+	}
+	private traceMessage(direction: "sent" | "received", id: string): void {
+		try {
+			this.causalTrace?.message(
+				direction,
+				id,
+				this.selfMembershipId ? { name: this.self, membershipId: this.selfMembershipId } : undefined,
+			);
+			this.onMessage?.(direction, id);
+		} catch {
+			/* Observability cannot change whether an authenticated message was delivered/consumed. */
 		}
 	}
 

@@ -55,27 +55,14 @@ export function mergeSettings(global: unknown, project: unknown): Record<string,
 	const globalRecord = typeof global === "object" && global !== null ? (global as Record<string, unknown>) : {};
 	const projectRecord = typeof project === "object" && project !== null ? (project as Record<string, unknown>) : {};
 	const merged = { ...globalRecord, ...projectRecord };
-	if ("peers" in globalRecord || "peers" in projectRecord) {
-		const globalPeers =
-			typeof globalRecord.peers === "object" && globalRecord.peers !== null
-				? (globalRecord.peers as Record<string, unknown>)
-				: {};
-		const projectPeers =
-			typeof projectRecord.peers === "object" && projectRecord.peers !== null
-				? (projectRecord.peers as Record<string, unknown>)
-				: {};
-		merged.peers = { ...globalPeers, ...projectPeers };
-	}
-	if ("tasks" in globalRecord || "tasks" in projectRecord) {
-		const globalTasks =
-			typeof globalRecord.tasks === "object" && globalRecord.tasks !== null
-				? (globalRecord.tasks as Record<string, unknown>)
-				: {};
-		const projectTasks =
-			typeof projectRecord.tasks === "object" && projectRecord.tasks !== null
-				? (projectRecord.tasks as Record<string, unknown>)
-				: {};
-		merged.tasks = { ...globalTasks, ...projectTasks };
+	for (const key of ["peers", "tasks", "limits", "cleanup", "tracing"] as const) {
+		if (!(key in globalRecord) && !(key in projectRecord)) continue;
+		const globalGroup = globalRecord[key];
+		const projectGroup = projectRecord[key];
+		merged[key] = {
+			...(typeof globalGroup === "object" && globalGroup !== null ? globalGroup : {}),
+			...(typeof projectGroup === "object" && projectGroup !== null ? projectGroup : {}),
+		};
 	}
 	return merged;
 }

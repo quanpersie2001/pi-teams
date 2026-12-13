@@ -1,3 +1,13 @@
+import type { RuntimeRetirementPort, RuntimeRunRetirement } from "../domain/runtime-resource.js";
+import { deriveTeamId } from "../domain/team.js";
+import {
+	parseWorkflowArtifactManifestV1,
+	type WorkflowArtifactHandoffPort,
+	type WorkflowArtifactHandoffResult,
+	type WorkflowArtifactManifestV1,
+} from "../domain/workflow-artifact.js";
+import type { SessionCausalTrace } from "./session-causal-trace.js";
+import type { SessionResourceBudgetPort } from "./session-resource-budget.js";
 // AgentManager owns run lifecycle, admission capacity, subscriptions and
 // owner-aware delivery projection. Child-process RPC owns execution outcomes.
 //
@@ -6,6 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentDefinitionSnapshot, ThinkingLevel } from "../domain/agent-definition.js";
 import {
 	type AgentRun,
@@ -42,6 +53,7 @@ import type {
 	AgentRegistryEntry,
 	CompletedRunHistoryEntry,
 	HandleProjector,
+	ManagedRegistryRowIdentity,
 	PersistedExecutionBackend,
 	PersistedRegistryEntry,
 	SubagentRunStore,
@@ -49,6 +61,7 @@ import type {
 import {
 	hasVerifiedCleanupProof,
 	isIncompatibleRegistryEntry,
+	isValidNativeWriterId,
 	toHistoryEntry,
 	toRegistryEntry,
 } from "./run-registry.js";
@@ -107,6 +120,9 @@ export interface AgentManagerOptions {
 	cwd: string;
 	configCwd: string;
 	getSessionId?: () => string;
+	/** Composition-owned startup/controller gate, rechecked across admission awaits. */
+	assertAdmission?: () => void;
+	workflowArtifacts?: WorkflowArtifactHandoffPort;
 	registryStore?: SubagentRunStore;
 	worktreeService?: WorktreeService;
 	teamService?: TeamService;
@@ -143,6 +159,9 @@ type LaunchPlan =
  * it, the owned child is force-terminated through the backend port.
  */
 const BUDGET_ENFORCEMENT_GRACE_MS = 2_000;
+const ENFORCEMENT_OPERATION_TIMEOUT_MS = 5_000;
+const BACKEND_ADMISSION_TIMEOUT_MS = 30_000;
+const SESSION_TEARDOWN_CLEANUP_TIMEOUT_MS = 5_000;
 
 /**
  * Session teardown grace (ADR 0007 §1, roadmap T1): after the abort request,
@@ -158,8 +177,30 @@ function enforcementDelay(ms: number): Promise<void> {
 	return promise;
 }
 
+function withTimeout<T>(operation: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms.`)), timeoutMs);
+	});
+	return Promise.race([operation, timeout]).finally(() => clearTimeout(timer));
+}
+
+function withDeadline<T>(operation: Promise<T>, deadline: number, label: string): Promise<T> {
+	return withTimeout(operation, Math.max(0, deadline - Date.now()), label);
+}
+
 interface RunInternals {
+	causalTrace?: SessionCausalTrace;
 	record: AgentRun;
+	admissionEpoch: number;
+	sessionGeneration: number;
+	/** Physical writer captured at allocation, not a mutable conversation owner. */
+	nativeWriterId: string;
+	workflowArtifacts?: WorkflowArtifactHandoffPort;
+	runtimeRetirement?: RuntimeRetirementPort;
+	resourceBudget?: SessionResourceBudgetPort;
+	resourceBudgetStopRequested?: boolean;
+	executionBackend: AgentExecutionBackend;
 	backend?: AgentExecutionBackend;
 	cwd: string;
 	settle: Promise<AgentRun>;
@@ -180,7 +221,9 @@ interface RunInternals {
 	worktreeInfo?: WorktreeInfo;
 	finalizePromise?: Promise<void>;
 	settlementPromise?: Promise<void>;
-	/** Backend verified that the owned child resource is gone. */
+	/** Worker exit is independent of verified aggregate resource disposal. */
+	processExited?: true;
+	/** Backend verified that every owned child resource is gone. */
 	childExited?: true;
 	controlsFlushing?: boolean;
 	lastFocusState?: ChildState;
@@ -199,6 +242,12 @@ interface RunInternals {
 export interface ReleaseOptions {
 	cleanupWorktree?: boolean;
 }
+
+export interface TeammateShutdownObservation {
+	readonly name: string;
+	readonly membershipId?: string;
+}
+type TeammateShutdownObserver = (observation: Readonly<TeammateShutdownObservation>) => void | Promise<void>;
 
 export interface TeammateStatus {
 	name: string;
@@ -238,16 +287,26 @@ export class AgentManager {
 	private settings: SubagentsSettings;
 	private disposed = false;
 	private shuttingDown = false;
+	private activeSessionId = "unknown-session";
+	private sessionGeneration = 0;
 	private admissionBlockReason: string | undefined;
 	private sessionShutdownOperation: Promise<void> | undefined;
 	private sessionShutdownComplete = false;
 	private admissionEpoch = 0;
+	/** Run identities whose publication was rejected must never be projected again. */
+	private readonly rejectedPublicationIds = new Set<string>();
 
 	private readonly registry: AgentRegistry;
 	private readonly backends: readonly AgentExecutionBackend[];
 	private readonly cwd: string;
 	private readonly configCwd: string;
 	private readonly getSessionId: () => string;
+	private readonly assertAdmission: (() => void) | undefined;
+	private workflowArtifacts: WorkflowArtifactHandoffPort | undefined;
+	private runtimeRetirement: RuntimeRetirementPort | undefined;
+	private resourceBudget: SessionResourceBudgetPort | undefined;
+	private readonly retiredRunIds = new Set<string>();
+	private readonly pendingOutputHandoffs = new Map<string, Promise<void>>();
 	private readonly idFactory: () => string;
 	private readonly now: () => number;
 	/** Cooperative window before the verified teardown force-kill. */
@@ -259,13 +318,19 @@ export class AgentManager {
 		| ((name: string, membershipId?: string, phase?: "fence" | "reconcile") => void | Promise<void>)
 		| undefined;
 	private readonly taskShutdownReconcilers = new Set<NonNullable<typeof this.taskShutdownReconciler>>();
+	private readonly sessionShutdownFinalizers = new Set<() => Promise<void>>();
 	private readonly teammateRuntime = new TeammateRuntime();
 	private readonly teammateLocks = new Map<string, Promise<void>>();
 	private readonly pendingMailboxAssignments = new Set<string>();
+	private pendingAllocations = 0;
+	private pendingPrivateCleanups = 0;
 	private readonly shuttingDownTeammates = new Set<string>();
 	private readonly teammateShutdownOperations = new Map<string, Promise<boolean>>();
+	private readonly teammateShutdownObservers = new Set<TeammateShutdownObserver>();
 	private readonly terminalCleanupByChild = new WeakMap<AgentExecutionBackend, Map<string, Promise<void>>>();
 	private preservedRegistryEntries: PersistedRegistryEntry[] = [];
+	/** Identities emitted successfully by this manager; used only for later replacement/removal. */
+	private managedRegistryIdentities: ManagedRegistryRowIdentity[] = [];
 	/** Rows owned by other conversations/extensions; kept verbatim on every rewrite. */
 	private foreignRegistryEntries: PersistedRegistryEntry[] = [];
 	/** Hard time-budget watchdog; timers never mutate settled/disposed runs. */
@@ -279,6 +344,9 @@ export class AgentManager {
 		this.configCwd = options.configCwd;
 		this.maxConcurrent = Math.max(1, Math.floor(options.settings.maxConcurrent));
 		this.getSessionId = options.getSessionId ?? (() => "unknown-session");
+		this.assertAdmission = options.assertAdmission;
+		this.workflowArtifacts = options.workflowArtifacts;
+		this.activeSessionId = this.getSessionId() || "unknown-session";
 		this.idFactory = options.idFactory ?? (() => randomUUID());
 		this.now = options.now ?? (() => Date.now());
 		this.teardownGraceMs = options.teardownGraceMs ?? SESSION_TEARDOWN_GRACE_MS;
@@ -290,6 +358,16 @@ export class AgentManager {
 			onExpiry: (runId, decision) => this.handleBudgetExpiry(runId, decision),
 		});
 	}
+	setResourceBudget(budget: SessionResourceBudgetPort | undefined): void {
+		this.resourceBudget = budget;
+	}
+
+	setRuntimeRetirement(port: RuntimeRetirementPort | undefined): void {
+		this.runtimeRetirement = port;
+	}
+	setWorkflowArtifacts(port: WorkflowArtifactHandoffPort): void {
+		this.workflowArtifacts = port;
+	}
 	setTeamService(service: TeamService | undefined): void {
 		this.teamService = service;
 	}
@@ -300,10 +378,17 @@ export class AgentManager {
 	}
 
 	private assertAdmissionEpoch(epoch: number): void {
+		this.assertAdmission?.();
 		if (this.admissionBlockReason) throw new Error(`Agent admission is blocked: ${this.admissionBlockReason}`);
 		if (this.disposed || this.shuttingDown || epoch !== this.admissionEpoch)
 			throw new Error("AgentManager session changed during admission; no run was allocated.");
 	}
+	/** Session-bound consumers must durably settle while their controller and run records remain owned. */
+	registerSessionShutdownFinalizer(finalize: () => Promise<void>): () => void {
+		this.sessionShutdownFinalizers.add(finalize);
+		return () => this.sessionShutdownFinalizers.delete(finalize);
+	}
+
 	setTaskShutdownReconciler(
 		reconcile:
 			| ((name: string, membershipId?: string, phase?: "fence" | "reconcile") => void | Promise<void>)
@@ -330,23 +415,31 @@ export class AgentManager {
 		this.setMaxConcurrent(settings.maxConcurrent);
 	}
 	/** Begin a host session after the previous session's teardown completes. */
-	beginSession(): void {
+	beginSession(sessionId?: string): number {
 		if (this.disposed) throw new Error("AgentManager is disposed");
-		this.admissionBlockReason = undefined;
 		if (this.sessionShutdownOperation)
 			throw new Error("Cannot begin a session while previous session teardown is in progress.");
+		if (this.teammateLocks.size > 0)
+			throw new Error("Cannot begin a session while previous teammate admissions are unresolved.");
 		if (this.shuttingDown && !this.sessionShutdownComplete)
 			throw new Error("Cannot begin a session while previous session cleanup is unconfirmed; retry session shutdown.");
 		if (
 			[...this.runs.values()].some((internal) => isActiveStatus(internal.record.status) || this.liveResource(internal))
 		)
 			throw new Error("Cannot begin a session while previous child cleanup is unconfirmed; retry session shutdown.");
+		this.admissionBlockReason = undefined;
 		this.teammateRuntime.clearSettled();
+		this.activeSessionId = (sessionId ?? this.getSessionId()) || "unknown-session";
+		this.sessionGeneration += 1;
+		this.preservedRegistryEntries = [];
+		this.foreignRegistryEntries = [];
+		this.managedRegistryIdentities = [];
 		this.admissionEpoch += 1;
 		this.shuttingDown = false;
 		this.sessionShutdownOperation = undefined;
 		this.sessionShutdownComplete = false;
 		for (const backend of this.backends) backend.setPresentationActive?.(true);
+		return this.sessionGeneration;
 	}
 
 	get currentSettings(): Readonly<SubagentsSettings> {
@@ -356,6 +449,11 @@ export class AgentManager {
 	setMaxConcurrent(n: number): void {
 		this.maxConcurrent = Math.max(1, Math.floor(n));
 		this.drainQueue();
+	}
+
+	private causalTrace: SessionCausalTrace | undefined;
+	setCausalTrace(trace: SessionCausalTrace | undefined): void {
+		this.causalTrace = trace;
 	}
 
 	getMaxConcurrent(): number {
@@ -380,6 +478,8 @@ export class AgentManager {
 	}
 
 	private emit(record: AgentRun, event: AgentLifecycleEventName): void {
+		const internal = this.runs.get(record.id);
+		if (internal?.record === record) internal.causalTrace?.run(record, event);
 		if (this.listeners.size === 0) return;
 		const snapshot = toRunSnapshot(record);
 		const payload: AgentLifecycleEvent = {
@@ -430,6 +530,7 @@ export class AgentManager {
 
 	/** Read a settled history receipt without adopting or attaching to an old process. */
 	getHistoricalRun(agentId: string): AgentRun | undefined {
+		if (this.isPrivateRetired(agentId)) return undefined;
 		const entry = this.registryStore?.readHistory().find((item) => item.id === agentId);
 		return entry ? historyToRun(entry) : undefined;
 	}
@@ -445,6 +546,7 @@ export class AgentManager {
 		const record = cloneRecord(internal.record);
 		const resource = this.liveResource(internal);
 		if (resource) record.handle = resource.handle;
+		if (this.isPrivateRetired(record.id)) this.scrubPrivateRecord(record);
 		return record;
 	}
 
@@ -455,6 +557,120 @@ export class AgentManager {
 	/** Promise resolving when the run reaches a terminal status. */
 	whenSettled(agentId: string): Promise<AgentRun> | undefined {
 		return this.runs.get(agentId)?.settle;
+	}
+
+	/**
+	 * Capture a read-only inventory getter for this manager session scope.
+	 * Preserved/foreign registry rows (including opaque leftovers) are not in
+	 * `runs`; the native caller MUST also include the raw run-store reference
+	 * snapshot, or it cannot establish complete project coverage.
+	 */
+	capturePrivateCleanupInventory(): () => { state: "complete" | "unknown"; records: readonly unknown[] } {
+		const capturedSessionId = this.activeSessionId;
+		const capturedGeneration = this.sessionGeneration;
+		const scope = { sessionId: capturedSessionId, teamId: deriveTeamId(capturedSessionId) };
+		const unknown = () => ({ state: "unknown" as const, records: [] as readonly unknown[] });
+
+		const scopeUnknown = (): boolean =>
+			this.disposed ||
+			this.shuttingDown ||
+			this.admissionBlockReason !== undefined ||
+			this.activeSessionId !== capturedSessionId ||
+			this.sessionGeneration !== capturedGeneration ||
+			capturedSessionId === "unknown-session" ||
+			!isValidNativeWriterId(capturedSessionId) ||
+			this.pendingAllocations > 0 ||
+			this.pendingPrivateCleanups > 0 ||
+			this.runs.size > 4096 ||
+			this.queue.length > 0 ||
+			this.teammateLocks.size > 0 ||
+			this.pendingMailboxAssignments.size > 0 ||
+			this.pendingOutputHandoffs.size > 0 ||
+			this.shuttingDownTeammates.size > 0 ||
+			this.teammateShutdownOperations.size > 0 ||
+			this.sessionShutdownOperation !== undefined ||
+			this.teamService?.current?.members.some(
+				(member) => member.operation !== undefined || member.recoveryFence !== undefined,
+			) === true;
+		return () => {
+			if (scopeUnknown()) return unknown();
+
+			try {
+				const retainedByRun = new Map<string, ReturnType<TeammateRuntime["get"]>>();
+				for (const runtime of this.teammateRuntime.values()) {
+					if (runtime.operation !== undefined || runtime.recoveryError !== undefined || runtime.state === "busy")
+						return unknown();
+					if (runtime.handle === undefined) {
+						if (runtime.backend !== undefined || runtime.currentRunId !== undefined) return unknown();
+						continue;
+					}
+					if (!runtime.backend || !runtime.currentRunId || runtime.state !== "idle") return unknown();
+					const owner = this.runs.get(runtime.currentRunId);
+					if (
+						!owner ||
+						owner.sessionGeneration !== capturedGeneration ||
+						owner.nativeWriterId !== capturedSessionId ||
+						owner.record.teammateName !== runtime.name ||
+						owner.record.membershipId !== runtime.membershipId ||
+						(owner.record.handle !== undefined && owner.record.handle !== runtime.handle) ||
+						(owner.backend !== undefined && owner.backend !== runtime.backend) ||
+						(runtime.sessionFile !== undefined && runtime.sessionFile !== owner.record.sessionFile) ||
+						(runtime.worktreeInfo !== undefined && owner.record.worktree === undefined) ||
+						retainedByRun.has(runtime.currentRunId)
+					)
+						return unknown();
+					retainedByRun.set(runtime.currentRunId, runtime);
+				}
+
+				const records: unknown[] = [];
+				for (const [runId, internal] of this.runs) {
+					if (
+						internal.record.id !== runId ||
+						internal.sessionGeneration !== capturedGeneration ||
+						internal.nativeWriterId !== capturedSessionId ||
+						isActiveStatus(internal.record.status) ||
+						internal.record.recoveryError !== undefined ||
+						(internal.worktreeInfo !== undefined && internal.record.worktree === undefined)
+					)
+						return unknown();
+
+					const retained = retainedByRun.get(runId);
+					let entry: AgentRegistryEntry;
+					if (internal.record.handle !== undefined) {
+						if (!internal.backend) return unknown();
+						entry = toRegistryEntry(internal.record, internal.cwd, this.configCwd, this.projectHandle(internal));
+						if (entry.handle === undefined) return unknown();
+					} else if (retained) {
+						if (!retained.handle || !retained.backend) return unknown();
+						const projected: AgentRun = {
+							...internal.record,
+							handle: retained.handle,
+							...(retained.recoveryError !== undefined ? { recoveryError: retained.recoveryError } : {}),
+						};
+						const backend = retained.backend as AgentExecutionBackend & PersistedExecutionBackend;
+						const projector: HandleProjector = (handle, sessionFile) => backend.serializeHandle?.(handle, sessionFile);
+						entry = toRegistryEntry(projected, retained.cwd ?? internal.cwd, this.configCwd, projector);
+						if (entry.handle === undefined) return unknown();
+					} else {
+						entry = toRegistryEntry(internal.record, internal.cwd, this.configCwd);
+					}
+
+					records.push(
+						structuredClone({
+							...entry,
+							raw: internal.record,
+							...(retained ? { retained: { ...retained, backend: undefined } } : {}),
+							nativeWriterId: capturedSessionId,
+							scope,
+						}),
+					);
+				}
+				if (scopeUnknown()) return unknown();
+				return { state: "complete", records };
+			} catch {
+				return unknown();
+			}
+		};
 	}
 
 	teammateMembershipId(name: string): string | undefined {
@@ -502,9 +718,20 @@ export class AgentManager {
 		};
 	}
 
+	/** Post-success diagnostics only. Native consumers own their original scope and in-flight drain. */
+	registerTeammateShutdownObserver(observer: TeammateShutdownObserver): () => void {
+		this.teammateShutdownObservers.add(observer);
+		return () => {
+			this.teammateShutdownObservers.delete(observer);
+		};
+	}
+
 	shutdownTeammate(name: string): Promise<boolean> {
 		const existing = this.teammateShutdownOperations.get(name);
 		if (existing) return existing;
+		const observers = [...this.teammateShutdownObservers];
+		const membershipId = this.teammateMembershipId(name);
+		const observation = Object.freeze({ name, ...(membershipId !== undefined ? { membershipId } : {}) });
 		const operation = this.shutdownTeammateCore(name);
 		this.teammateShutdownOperations.set(name, operation);
 		void operation
@@ -512,6 +739,21 @@ export class AgentManager {
 				if (this.teammateShutdownOperations.get(name) === operation) this.teammateShutdownOperations.delete(name);
 			})
 			.catch(() => {});
+		// The earlier finally reaction clears the operation map before diagnostics run.
+		void operation.then(
+			(changed) => {
+				if (!changed) return;
+				for (const observer of observers) {
+					try {
+						void Promise.resolve(observer(observation)).catch(() => {});
+					} catch {
+						/* Optional diagnostics must never change successful teardown. */
+					}
+				}
+			},
+			() => {},
+		);
+
 		return operation;
 	}
 
@@ -519,6 +761,7 @@ export class AgentManager {
 		const member = this.teamService?.current?.members.find((candidate) => candidate.name === name);
 		const runtime = this.teammateRuntime.get(name);
 		if (!member && !runtime) return false;
+		const deadline = Date.now() + this.teardownGraceMs + SESSION_TEARDOWN_CLEANUP_TIMEOUT_MS;
 		if (this.shuttingDownTeammates.has(name)) throw new Error(`Shutdown already in progress for @${name}.`);
 		this.shuttingDownTeammates.add(name);
 		if (runtime) runtime.operation = "shutting_down";
@@ -541,129 +784,167 @@ export class AgentManager {
 			throw new Error(`Could not persist shutdown intent for @${name}; shutdown was not started.`);
 		}
 		try {
-			await this.reconcileShutdownTasks(name, membershipId, "fence");
+			await withDeadline(this.reconcileShutdownTasks(name, membershipId, "fence"), deadline, `Task fence for @${name}`);
 			// Fence admission before cancellation; never hold the teammate lock while waiting for settlement.
 			const owned = [...this.runs.values()].filter(
 				(run) => run.record.teammateName === name && isActiveStatus(run.record.status),
 			);
 			// Stop RPCs may reject or hang; enforcement deadline starts independently and never awaits them.
 			for (const run of owned) void this.stop(run.record.id).catch(() => false);
-			await Promise.all(owned.map((run) => this.enforceStopDeadline(run, this.teardownGraceMs)));
+			await Promise.all(owned.map((run) => this.enforceStopDeadline(run, this.teardownGraceMs, deadline)));
 			const unsettled = owned.find((run) => isActiveStatus(run.record.status));
 			if (unsettled)
 				throw new Error(
 					`Shutdown could not verify settlement for @${name}; run ${unsettled.record.id} remains active.`,
 				);
-			await Promise.all(owned.map((run) => run.settle));
-			await Promise.all(owned.map((run) => run.finalizePromise).filter((promise) => promise !== undefined));
+			await withDeadline(Promise.all(owned.map((run) => run.settle)), deadline, `Settlement for @${name}`);
+			await withDeadline(
+				Promise.all(owned.map((run) => run.finalizePromise).filter((promise) => promise !== undefined)),
+				deadline,
+				`Finalization for @${name}`,
+			);
+			const related = [...this.runs.values()].filter(
+				(run) => run.record.teammateName === name && run.record.membershipId === membershipId,
+			);
+			await withDeadline(
+				(async () => {
+					for (const run of related) {
+						await run.settlementPromise;
+						await run.finalizePromise;
+					}
+				})(),
+				deadline,
+				`Related run finalization for @${name}`,
+			);
 			if (!persistPhase("settled")) throw new Error(`Could not persist settled shutdown phase for @${name}.`);
-			await this.reconcileShutdownTasks(name, membershipId, "reconcile");
+			await withDeadline(
+				this.reconcileShutdownTasks(name, membershipId, "reconcile"),
+				deadline,
+				`Task reconciliation for @${name}`,
+			);
 			if (!persistPhase("tasks_reconciled"))
 				throw new Error(`Could not persist task reconciliation phase for @${name}.`);
-			return await this.withTeammateLock(name, async () => {
-				const stillActive = [...this.runs.values()].find(
-					(run) => run.record.teammateName === name && isActiveStatus(run.record.status),
-				);
-				if (stillActive)
-					throw new Error(
-						`Shutdown could not verify settlement for @${name}; run ${stillActive.record.id} remains active.`,
+			return await withDeadline(
+				this.withTeammateLock(name, async () => {
+					const stillActive = [...this.runs.values()].find(
+						(run) => run.record.teammateName === name && isActiveStatus(run.record.status),
 					);
-				const ownerId =
-					runtime?.currentRunId ?? [...this.runs.values()].find((run) => run.record.teammateName === name)?.record.id;
-				const registryRows = [
-					...(this.registryStore?.readRegistry() ?? []),
-					...this.preservedRegistryEntries,
-					...this.foreignRegistryEntries,
-				];
-				const hasOpaqueReceipt = registryRows.some(isIncompatibleRegistryEntry);
-				const hasUncorrelatedNamedReceipt = registryRows.some(
-					(entry) =>
-						!isIncompatibleRegistryEntry(entry) &&
-						!hasVerifiedCleanupProof(entry) &&
-						entry.teammateName === name &&
-						entry.membershipId === undefined,
-				);
-				if (member?.recoveryFence && hasUncorrelatedNamedReceipt)
-					throw new Error(`Shutdown cannot correlate a legacy receipt to @${name}; membership remains fenced.`);
-				const receipts = [
-					...new Map(
-						registryRows.flatMap((entry) =>
-							!isIncompatibleRegistryEntry(entry) &&
-							membershipId !== undefined &&
-							entry.membershipId === membershipId &&
-							!hasVerifiedCleanupProof(entry) &&
-							(entry.handle !== undefined || entry.recoveryError !== undefined)
-								? [[entry.id, entry] as const]
-								: [],
-						),
-					).values(),
-				];
-				if ((member?.recoveryFence || existingPhase !== undefined) && hasOpaqueReceipt)
-					throw new Error(
-						`Shutdown cannot resolve an incompatible persisted receipt for @${name}; membership remains fenced.`,
-					);
-				const ownerRun = ownerId ? this.runs.get(ownerId) : undefined;
-				const ownerBackend = runtime?.backend ?? ownerRun?.backend;
-				const ownerHandle = runtime?.handle ?? ownerRun?.record.handle;
-				const ownerIsLocallyDisposable = ownerBackend !== undefined && ownerHandle !== undefined;
-				const ownerSerialized = ownerIsLocallyDisposable
-					? (ownerBackend as AgentExecutionBackend & PersistedExecutionBackend).serializeHandle?.(
-							ownerHandle,
-							runtime?.sessionFile ?? ownerRun?.record.sessionFile,
-						)
-					: undefined;
-				const staleReceipts = receipts.filter((receipt) => {
-					if (receipt.id === ownerId && ownerIsLocallyDisposable) return false;
-					if (!ownerSerialized || !receipt.handle) return true;
-					return receipt.handle.childId !== ownerSerialized.childId;
-				});
-				for (const receipt of staleReceipts) {
-					if (!(await this.attemptStaleDisposal(receipt)))
+					if (stillActive)
 						throw new Error(
-							`Shutdown could not verify disposal of persisted run ${receipt.id}; membership remains fenced.`,
+							`Shutdown could not verify settlement for @${name}; run ${stillActive.record.id} remains active.`,
 						);
-				}
-				if (staleReceipts.length > 0) {
-					const disposedIds = new Set(staleReceipts.map((entry) => entry.id));
-					this.preservedRegistryEntries = this.preservedRegistryEntries.filter(
-						(entry) => isIncompatibleRegistryEntry(entry) || !disposedIds.has(entry.id),
+					const ownerId =
+						runtime?.currentRunId ?? [...this.runs.values()].find((run) => run.record.teammateName === name)?.record.id;
+					const registryRows = [
+						...(this.registryStore?.readRegistry() ?? []),
+						...this.preservedRegistryEntries,
+						...this.foreignRegistryEntries,
+					];
+					const hasOpaqueReceipt = registryRows.some(isIncompatibleRegistryEntry);
+					const hasUncorrelatedNamedReceipt = registryRows.some(
+						(entry) =>
+							!isIncompatibleRegistryEntry(entry) &&
+							!hasVerifiedCleanupProof(entry) &&
+							entry.teammateName === name &&
+							entry.membershipId === undefined,
 					);
-					this.foreignRegistryEntries = this.foreignRegistryEntries.filter(
-						(entry) => isIncompatibleRegistryEntry(entry) || !disposedIds.has(entry.id),
-					);
-					this.syncRegistry();
-				}
-				let ownerCleanupVerified = false;
-				if (ownerId) {
-					await this.releaseCore(ownerId, {}, "shutdown", () => {
-						ownerCleanupVerified = true;
-						if (!persistPhase("resources_disposed"))
-							throw new Error(`Could not persist verified cleanup proof for @${name}.`);
+					if (member?.recoveryFence && hasUncorrelatedNamedReceipt)
+						throw new Error(`Shutdown cannot correlate a legacy receipt to @${name}; membership remains fenced.`);
+					const receipts = [
+						...new Map(
+							registryRows.flatMap((entry) =>
+								!isIncompatibleRegistryEntry(entry) &&
+								membershipId !== undefined &&
+								entry.membershipId === membershipId &&
+								!hasVerifiedCleanupProof(entry) &&
+								(entry.handle !== undefined || entry.recoveryError !== undefined)
+									? [[entry.id, entry] as const]
+									: [],
+							),
+						).values(),
+					];
+					if ((member?.recoveryFence || existingPhase !== undefined) && hasOpaqueReceipt)
+						throw new Error(
+							`Shutdown cannot resolve an incompatible persisted receipt for @${name}; membership remains fenced.`,
+						);
+					const ownerRun = ownerId ? this.runs.get(ownerId) : undefined;
+					const ownerBackend = runtime?.backend ?? ownerRun?.backend;
+					const ownerHandle = runtime?.handle ?? ownerRun?.record.handle;
+					const ownerIsLocallyDisposable = ownerBackend !== undefined && ownerHandle !== undefined;
+					const ownerSerialized = ownerIsLocallyDisposable
+						? (ownerBackend as AgentExecutionBackend & PersistedExecutionBackend).serializeHandle?.(
+								ownerHandle,
+								runtime?.sessionFile ?? ownerRun?.record.sessionFile,
+							)
+						: undefined;
+					const staleReceipts = receipts.filter((receipt) => {
+						if (receipt.id === ownerId && ownerIsLocallyDisposable) return false;
+						if (!ownerSerialized || !receipt.handle) return true;
+						return receipt.handle.childId !== ownerSerialized.childId;
 					});
-				} else if (runtime?.backend && runtime.handle) {
-					throw new Error(`Shutdown cannot verify ownership for @${name}.`);
-				}
-				const receiptCleanupVerified = staleReceipts.length > 0;
-				const priorCleanupVerified = existingPhase === "resources_disposed";
-				if (
-					(member?.recoveryFence || (existingPhase !== undefined && existingPhase !== "resources_disposed")) &&
-					!ownerCleanupVerified &&
-					!receiptCleanupVerified &&
-					!priorCleanupVerified
-				)
-					throw new Error(
-						`Shutdown recovery for @${name} has no correlated cleanup receipt; membership remains fenced.`,
+					for (const receipt of staleReceipts) {
+						if (!(await this.attemptStaleDisposal(receipt)))
+							throw new Error(
+								`Shutdown could not verify disposal of persisted run ${receipt.id}; membership remains fenced.`,
+							);
+					}
+					if (staleReceipts.length > 0) {
+						const disposedIds = new Set(staleReceipts.map((entry) => entry.id));
+						this.preservedRegistryEntries = this.preservedRegistryEntries.filter(
+							(entry) => isIncompatibleRegistryEntry(entry) || !disposedIds.has(entry.id),
+						);
+						this.foreignRegistryEntries = this.foreignRegistryEntries.filter(
+							(entry) => isIncompatibleRegistryEntry(entry) || !disposedIds.has(entry.id),
+						);
+						this.syncRegistry();
+					}
+					let ownerCleanupVerified = false;
+					if (ownerId) {
+						await this.releaseCore(ownerId, {}, "shutdown", () => {
+							ownerCleanupVerified = true;
+							if (!persistPhase("resources_disposed"))
+								throw new Error(`Could not persist verified cleanup proof for @${name}.`);
+						});
+					} else if (runtime?.backend && runtime.handle) {
+						throw new Error(`Shutdown cannot verify ownership for @${name}.`);
+					}
+					const receiptCleanupVerified = staleReceipts.length > 0;
+					const priorCleanupVerified = existingPhase === "resources_disposed";
+					if (
+						(member?.recoveryFence || (existingPhase !== undefined && existingPhase !== "resources_disposed")) &&
+						!ownerCleanupVerified &&
+						!receiptCleanupVerified &&
+						!priorCleanupVerified
+					)
+						throw new Error(
+							`Shutdown recovery for @${name} has no correlated cleanup receipt; membership remains fenced.`,
+						);
+					if (!persistPhase("resources_disposed")) throw new Error(`Could not persist cleanup phase for @${name}.`);
+					await this.promoteWorkflowOutputs(
+						[...this.runs.values()].filter(
+							(run) => run.record.teammateName === name && run.record.membershipId === membershipId,
+						),
 					);
-				if (!persistPhase("resources_disposed")) throw new Error(`Could not persist cleanup phase for @${name}.`);
-				if (!ownerId) await this.teamService?.discardPending(name, "shutdown");
-				if (this.teammateRuntime.get(name) !== runtime)
-					throw new Error(`Membership changed during shutdown for @${name}.`);
-				if (this.teamService && !this.teamService.removeMember(name, membershipId, true))
-					throw new Error(`Could not persist removal of teammate @${name}; membership remains available for recovery.`);
-				this.teammateRuntime.remove(name, runtime);
-				shutdownComplete = true;
-				return true;
-			});
+					await this.retirePrivateRunReferences(
+						related,
+						this.taskShutdownReconcilers.size > 0 || this.taskShutdownReconciler !== undefined,
+					);
+					if (!ownerId) await this.teamService?.discardPending(name, "shutdown");
+					if (this.teammateRuntime.get(name) !== runtime)
+						throw new Error(`Membership changed during shutdown for @${name}.`);
+					if (Date.now() >= deadline)
+						throw new Error(`Shutdown deadline expired for @${name}; verified cleanup remains available for recovery.`);
+					if (this.teamService && !this.teamService.removeMember(name, membershipId, true))
+						throw new Error(
+							`Could not persist removal of teammate @${name}; membership remains available for recovery.`,
+						);
+					this.teammateRuntime.remove(name, runtime);
+					shutdownComplete = true;
+					return true;
+				}),
+				deadline,
+				`Resource cleanup for @${name}`,
+			);
 		} catch (error) {
 			const recoveryError = `Shutdown for @${name} remains fenced: ${errorText(error)}`;
 			if (runtime) this.teammateRuntime.setRecoveryError(name, recoveryError);
@@ -699,6 +980,7 @@ export class AgentManager {
 	 * registry before anything is allocated).
 	 */
 	async spawn(request: SpawnRequest): Promise<AgentRun> {
+		this.assertAdmission?.();
 		const plan: LaunchPlan = { kind: "launch", prompt: request.prompt };
 		return this.allocate(request, plan);
 	}
@@ -784,9 +1066,24 @@ export class AgentManager {
 		return undefined;
 	}
 
+	private async observePrivateCleanup<T>(operation: () => Promise<T>): Promise<T> {
+		this.pendingPrivateCleanups += 1;
+		try {
+			return await operation();
+		} finally {
+			this.pendingPrivateCleanups -= 1;
+		}
+	}
+
 	private async allocate(request: SpawnRequest, plan: LaunchPlan, worktree?: WorktreeInfo): Promise<AgentRun> {
-		if (request.name === undefined) return this.allocateCore(request, plan, worktree);
-		return this.withTeammateLock(request.name, () => this.allocateCore(request, plan, worktree));
+		this.pendingAllocations += 1;
+		try {
+			const epoch = this.admissionEpoch;
+			if (request.name === undefined) return await this.allocateCore(request, plan, worktree, epoch);
+			return await this.withTeammateLock(request.name, () => this.allocateCore(request, plan, worktree, epoch));
+		} finally {
+			this.pendingAllocations -= 1;
+		}
 	}
 
 	private async withTeammateLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
@@ -797,19 +1094,36 @@ export class AgentManager {
 		});
 		const tail = prior.then(() => gate);
 		this.teammateLocks.set(name, tail);
-		await prior;
+		let acquired = false;
 		try {
+			await withTimeout(prior, BACKEND_ADMISSION_TIMEOUT_MS, `Teammate @${name} lock`);
+			acquired = true;
 			return await operation();
 		} finally {
 			release();
-			if (this.teammateLocks.get(name) === tail) this.teammateLocks.delete(name);
+			if (acquired) {
+				if (this.teammateLocks.get(name) === tail) this.teammateLocks.delete(name);
+			} else {
+				// Keep the timed-out gate in the chain until its predecessor settles;
+				// deleting it early would let a replacement bypass the unresolved owner.
+				void tail.then(() => {
+					if (this.teammateLocks.get(name) === tail) this.teammateLocks.delete(name);
+				});
+			}
 		}
 	}
 
-	private async allocateCore(request: SpawnRequest, plan: LaunchPlan, worktree?: WorktreeInfo): Promise<AgentRun> {
+	private async allocateCore(
+		request: SpawnRequest,
+		plan: LaunchPlan,
+		worktree: WorktreeInfo | undefined,
+		epoch: number,
+	): Promise<AgentRun> {
+		this.assertAdmission?.();
 		if (this.admissionBlockReason) throw new Error(`Agent admission is blocked: ${this.admissionBlockReason}`);
 		if (this.disposed) throw new Error("AgentManager is disposed");
-		if (this.shuttingDown) throw new Error("AgentManager is shutting down");
+		if (this.shuttingDown || epoch !== this.admissionEpoch)
+			throw new Error("AgentManager session changed before admission completed");
 		if (request.color !== undefined && request.name === undefined)
 			throw new Error("Teammate color requires a named teammate.");
 		const color = request.color === undefined ? undefined : normalizeTeammateColor(request.color);
@@ -833,7 +1147,6 @@ export class AgentManager {
 			if (existingType !== undefined && request.type !== existingType)
 				throw new Error(`Teammate "@${request.name}" keeps its specialist role; use a new name for a different role.`);
 		}
-		const epoch = this.admissionEpoch;
 
 		// A blank/whitespace-only invocation model is treated as absent: admission
 		// trims it internally, so a raw-compare strict gate would otherwise let it
@@ -857,16 +1170,24 @@ export class AgentManager {
 
 		const snapshot = this.registry.resolveInvocation(request.type, overrides);
 		const background = request.run_in_background ?? snapshot.resolved.defaultBackground;
-		const owner: AgentOwner = request.owner ?? ({ kind: "conversation", sessionId: this.getSessionId() } as const);
+		const owner: AgentOwner = request.owner ?? ({ kind: "conversation", sessionId: this.activeSessionId } as const);
 		const delivery: DeliveryPolicy = request.delivery ?? (owner.kind === "conversation" ? "conversation" : "event");
 		const parentSession: ParentSessionRef = request.parentSession ?? {
-			sessionId: owner.kind === "conversation" ? owner.sessionId : this.getSessionId(),
+			sessionId: owner.kind === "conversation" ? owner.sessionId : this.activeSessionId,
 		};
-		const backend = await resolveBackend({ backends: this.backends });
+		const backend = await withTimeout(
+			resolveBackend({ backends: this.backends }),
+			BACKEND_ADMISSION_TIMEOUT_MS,
+			"Execution backend selection",
+		);
 		if (!backend) {
 			// The failure is the execution backend itself, not the model check that
 			// never ran: name the launcher problem and keep admission out of it.
-			const reason = await backendUnavailableReason({ backends: this.backends });
+			const reason = await withTimeout(
+				backendUnavailableReason({ backends: this.backends }),
+				BACKEND_ADMISSION_TIMEOUT_MS,
+				"Execution backend availability check",
+			);
 			throw new Error(
 				reason === undefined
 					? "No usable process launcher is available on this platform; model admission was not attempted."
@@ -878,14 +1199,18 @@ export class AgentManager {
 		// documented fallback to the caller/definition/parent model.
 		const strictRequest =
 			requestedModel !== undefined && invocationModel === requestedModel && this.settings.strictModelAdmission;
-		const admission = await backend.prepareModel({
-			...(requestedModel !== undefined ? { model: requestedModel } : {}),
-			...(invocationModel !== undefined && invocationModel !== requestedModel
-				? { fallbackModel: invocationModel }
-				: {}),
-			...(strictRequest ? { strict: true } : {}),
-			...(plan.kind === "resume" ? { sessionFile: plan.input.sessionFile } : {}),
-		});
+		const admission = await withTimeout(
+			backend.prepareModel({
+				...(requestedModel !== undefined ? { model: requestedModel } : {}),
+				...(invocationModel !== undefined && invocationModel !== requestedModel
+					? { fallbackModel: invocationModel }
+					: {}),
+				...(strictRequest ? { strict: true } : {}),
+				...(plan.kind === "resume" ? { sessionFile: plan.input.sessionFile } : {}),
+			}),
+			BACKEND_ADMISSION_TIMEOUT_MS,
+			"Backend model admission",
+		);
 		// The launch re-check stays strict only when admission 1 selected the requested model
 		// itself; a system-chosen fallback must not produce a "Requested model" failure.
 		const launchStrict = strictRequest && admission.fallback === undefined;
@@ -1001,6 +1326,19 @@ export class AgentManager {
 			}
 		}
 		const id = this.idFactory();
+		this.assertRunIdAvailable(id);
+		if (this.workflowArtifacts) {
+			if (await this.readWorkflowResult(id, this.workflowArtifacts))
+				throw new Error(`Cannot allocate run "${id}": workflow output already exists.`);
+			this.assertAdmissionEpoch(epoch);
+			this.assertRunIdAvailable(id);
+		}
+		const resourceBudget = this.resourceBudget;
+		if (resourceBudget) {
+			await resourceBudget.reserveRun(id);
+			this.assertAdmissionEpoch(epoch);
+			this.assertRunIdAvailable(id);
+		}
 		this.registry.trackSnapshot(id, snapshot);
 		if (plan.kind === "resume") {
 			plan.input.runId = id;
@@ -1049,6 +1387,14 @@ export class AgentManager {
 		const { promise: settle, resolve: resolveSettle } = Promise.withResolvers<AgentRun>();
 		const internal: RunInternals = {
 			record,
+			admissionEpoch: epoch,
+			sessionGeneration: this.sessionGeneration,
+			nativeWriterId: this.activeSessionId,
+			executionBackend: backend,
+			...(resourceBudget ? { resourceBudget } : {}),
+			...(this.causalTrace ? { causalTrace: this.causalTrace } : {}),
+			...(this.runtimeRetirement ? { runtimeRetirement: this.runtimeRetirement } : {}),
+			...(this.workflowArtifacts ? { workflowArtifacts: this.workflowArtifacts } : {}),
 			backend,
 			cwd: retained?.cwd ?? teammate?.cwd ?? (plan.kind === "resume" ? plan.input.cwd : this.cwd),
 			...(worktree !== undefined ? { worktreeInfo: { ...worktree } } : {}),
@@ -1070,6 +1416,7 @@ export class AgentManager {
 			delete retained.backend;
 		}
 		this.runs.set(id, internal);
+		internal.causalTrace?.run(record, "queued");
 		if (request.name !== undefined && teammate) {
 			this.teammateRuntime.reserve(request.name, id);
 			this.teamService?.recordAssignment({
@@ -1107,7 +1454,7 @@ export class AgentManager {
 	/** Read-only eligibility; does not expand steering or control admission. */
 	hasLiveFocus(agentId: string): boolean {
 		const internal = this.runs.get(agentId);
-		if (!internal || this.disposed || this.shuttingDown || internal.childExited) return false;
+		if (!internal || this.disposed || this.shuttingDown || internal.childExited || internal.processExited) return false;
 		const name = internal.record.teammateName;
 		if (name !== undefined) {
 			const runtime = this.teammateRuntime.get(name);
@@ -1420,6 +1767,44 @@ export class AgentManager {
 	 * authenticated child RPC within the bounded cooperative window or through
 	 * verified enforcement termination.
 	 */
+	/** Aggregate enforcement reuses the bounded owned-child path without pretending it is a per-run timeout. */
+	requestResourceBudgetStops(runIds: readonly string[], budget: SessionResourceBudgetPort): void {
+		for (const id of runIds) {
+			const internal = this.runs.get(id);
+			if (
+				!internal ||
+				internal.resourceBudget !== budget ||
+				!isActiveStatus(internal.record.status) ||
+				internal.resourceBudgetStopRequested
+			)
+				continue;
+			internal.resourceBudgetStopRequested = true;
+			this.beginEnforcedStop(internal);
+		}
+		// Retained idle SDK contexts can still warm caches; release them on spend/time exhaustion.
+		for (const runtime of this.teammateRuntime.values()) {
+			const internal = runtime.currentRunId ? this.runs.get(runtime.currentRunId) : undefined;
+			if (
+				!internal ||
+				internal.resourceBudget !== budget ||
+				!isTerminalStatus(internal.record.status) ||
+				!runtime.handle ||
+				internal.resourceBudgetStopRequested
+			)
+				continue;
+			internal.resourceBudgetStopRequested = true;
+			void this.release(internal.record.id).catch(() => {
+				if (this.runs.get(internal.record.id) !== internal) return;
+				internal.record.recoveryError = "Budget idle-context disposal was not verified; receipt retained.";
+				try {
+					this.syncRegistry();
+				} catch {
+					/* The retained capability remains available for explicit cleanup. */
+				}
+			});
+		}
+	}
+
 	private handleBudgetExpiry(runId: string, decision: BudgetExpiry): void {
 		const internal = this.runs.get(runId);
 		if (!internal || this.disposed || this.shuttingDown) return;
@@ -1469,22 +1854,53 @@ export class AgentManager {
 	 * SIGTERM→SIGKILL escalation, never a fabricated outcome). Shared by
 	 * budget expiry (2s) and session teardown (15s, ADR 0007 §1).
 	 */
-	private async enforceStopDeadline(internal: RunInternals, graceMs: number): Promise<void> {
-		await internal.launchReady;
+	private async enforceStopDeadline(
+		internal: RunInternals,
+		graceMs: number,
+		deadline?: number,
+		options: { waitForLaunchReady?: boolean; requireVerifiedExit?: boolean } = {},
+	): Promise<void> {
+		if (options.waitForLaunchReady !== false && internal.launchReady) {
+			if (deadline === undefined) await internal.launchReady;
+			else await withDeadline(internal.launchReady, deadline, `Child ${internal.record.id} startup`);
+		}
 		const outcome = await Promise.race([
 			internal.settle.then(() => "settled" as const),
 			enforcementDelay(graceMs).then(() => "deadline" as const),
 		]);
-		if (outcome === "settled") return;
+		if (outcome === "settled") {
+			if (options.requireVerifiedExit && !internal.childExited)
+				throw new Error(`Child ${internal.record.id} settled without verified process exit.`);
+			return;
+		}
 		if (this.runs.get(internal.record.id) !== internal || !isActiveStatus(internal.record.status)) return;
 		const backend = internal.backend;
 		const handle = internal.record.handle;
 		// Without the enforcement port (or already detached) only cooperative
 		// semantics exist; stopRequested keeps retrying on reconnects.
-		if (!backend?.enforceTerminate || !handle) return;
-		const status = await backend.enforceTerminate(handle, 0);
+		if (!backend?.enforceTerminate || !handle) {
+			if (options.requireVerifiedExit) throw new Error(`Child ${internal.record.id} has no verified enforcement path.`);
+			return;
+		}
+		const enforce = backend.enforceTerminate(handle, 0);
+		const status =
+			deadline === undefined
+				? await withTimeout(enforce, ENFORCEMENT_OPERATION_TIMEOUT_MS, `Child ${internal.record.id} enforcement`)
+				: await withDeadline(enforce, deadline, `Child ${internal.record.id} enforcement`);
 		if (this.runs.get(internal.record.id) !== internal) return;
-		await this.reconcileBackendStatus(internal, status);
+		if (
+			options.requireVerifiedExit &&
+			(status.childExited !== true ||
+				(status.state !== "completed" &&
+					status.state !== "failed" &&
+					status.state !== "stopped" &&
+					status.state !== "timeout"))
+		)
+			throw new Error(`Child ${internal.record.id} enforcement did not verify exit with a terminal observation.`);
+		const reconcile = this.reconcileBackendStatus(internal, status);
+		if (deadline === undefined)
+			await withTimeout(reconcile, ENFORCEMENT_OPERATION_TIMEOUT_MS, `Child ${internal.record.id} reconciliation`);
+		else await withDeadline(reconcile, deadline, `Child ${internal.record.id} reconciliation`);
 	}
 
 	/** Disarm the watchdog and drop the output subscription for one run. */
@@ -1517,6 +1933,20 @@ export class AgentManager {
 
 	/** Resume a terminal run from its persisted session after completion cleanup. */
 	async resume(agentId: string, prompt: string, options: ResumeOptions = {}): Promise<AgentRun> {
+		// A resume intent already retains its source while waiting for finalization,
+		// before the common allocation boundary becomes visible.
+		this.pendingAllocations += 1;
+		try {
+			return await this.resumeCore(agentId, prompt, options);
+		} finally {
+			this.pendingAllocations -= 1;
+		}
+	}
+
+	private async resumeCore(agentId: string, prompt: string, options: ResumeOptions): Promise<AgentRun> {
+		if (this.isPrivateRetired(agentId))
+			throw new Error("Private context was explicitly retired; cold resume is no longer available.");
+		this.assertAdmission?.();
 		if (this.admissionBlockReason) throw new Error(`Agent admission is blocked: ${this.admissionBlockReason}`);
 		if (this.disposed) throw new Error("AgentManager is disposed");
 		const internal = this.runs.get(agentId);
@@ -1647,7 +2077,18 @@ export class AgentManager {
 	 */
 	async getResult(agentId: string, options: GetResultOptions = {}): Promise<string> {
 		const internal = this.runs.get(agentId);
-		if (!internal) return `Agent not found: "${agentId}". It may have been cleaned up.`;
+		if (this.isPrivateRetired(agentId)) {
+			const artifact = await this.readWorkflowResult(agentId, internal?.workflowArtifacts ?? this.workflowArtifacts);
+			return artifact
+				? this.formatWorkflowResult(artifact)
+				: `Private context for "${agentId}" is retired; durable output is unavailable.`;
+		}
+		if (!internal) {
+			const artifact = await this.readWorkflowResult(agentId, this.workflowArtifacts);
+			return artifact
+				? this.formatWorkflowResult(artifact)
+				: `Agent not found: "${agentId}". It may have been cleaned up.`;
+		}
 
 		const signal = options.signal;
 		const abortedBeforeWait = signal?.aborted === true;
@@ -1666,8 +2107,215 @@ export class AgentManager {
 		}
 
 		if (isActiveStatus(internal.record.status)) return this.formatRecord(internal);
+		const full = this.readFullResult(internal.record);
+		if (full.text === undefined) {
+			const artifact = await this.readWorkflowResult(agentId, internal.workflowArtifacts);
+			if (artifact) {
+				internal.record.resultConsumed = true;
+				return this.formatRecord(internal, { text: artifact.result });
+			}
+		}
 		internal.record.resultConsumed = true;
-		return this.formatRecord(internal, this.readFullResult(internal.record));
+		return this.formatRecord(internal, full);
+	}
+
+	private isPrivateRetired(runId: string): boolean {
+		return this.retiredRunIds.has(runId) || this.registryStore?.isRetiredRun?.(runId) === true;
+	}
+
+	private scrubPrivateRecord(record: AgentRun): void {
+		delete record.handle;
+		delete record.sessionFile;
+		delete record.resultFile;
+		delete record.result;
+		delete record.resultTruncated;
+		delete record.resultOriginalLength;
+	}
+
+	private scrubRetiredInternal(internal: RunInternals): void {
+		this.retiredRunIds.add(internal.record.id);
+		this.scrubPrivateRecord(internal.record);
+		delete internal.backend;
+		delete internal.lastFocusState;
+		delete internal.worktreeInfo;
+		delete internal.launchPromise;
+		delete internal.launchReady;
+		delete internal.finalizePromise;
+		delete internal.settlementPromise;
+		delete internal.stopCommand;
+		internal.plan = { kind: "mailbox" };
+		internal.pendingSteers.length = 0;
+		internal.budgetOutputSeen?.clear();
+		delete internal.budgetOutputSeen;
+		internal.settle = Promise.resolve(cloneRecord(internal.record));
+		internal.resolveSettle = () => {};
+		this.managedRegistryIdentities = this.managedRegistryIdentities.filter(
+			(identity) => identity.id !== internal.record.id,
+		);
+	}
+
+	private async retirePrivateRunReferences(internals: readonly RunInternals[], taskScopeKnown: boolean): Promise<void> {
+		const store = this.registryStore;
+		if (!store?.retirePrivateReferences) return;
+		const groups = new Map<RuntimeRetirementPort, RunInternals[]>();
+		for (const internal of internals) {
+			if (!internal.runtimeRetirement) continue;
+			if (this.liveResource(internal) || internal.record.handle || !isTerminalStatus(internal.record.status))
+				throw new Error("Private retirement requires verified release of every owned child.");
+			const group = groups.get(internal.runtimeRetirement) ?? [];
+			group.push(internal);
+			groups.set(internal.runtimeRetirement, group);
+		}
+		for (const [port, group] of groups) {
+			const requests: RuntimeRunRetirement[] = [];
+			for (const internal of group) {
+				const artifact = await this.readWorkflowResult(internal.record.id, internal.workflowArtifacts);
+				requests.push({
+					runId: internal.record.id,
+					owner: structuredClone(internal.record.owner),
+					...(internal.record.membershipId !== undefined ? { membershipId: internal.record.membershipId } : {}),
+					...(artifact ? { output: artifact.manifest } : {}),
+					worktreeProtected:
+						internal.record.worktree !== undefined ||
+						internal.worktreeInfo !== undefined ||
+						internal.record.worktreeResult !== undefined,
+				});
+			}
+			try {
+				const result = await port.retire(requests, taskScopeKnown, (ids) => {
+					const selected = ids.map((id) => {
+						const internal = group.find((candidate) => candidate.record.id === id);
+						if (!internal) throw new Error("Retirement authority named an unrelated run.");
+						return internal;
+					});
+					const writerId = selected[0]?.nativeWriterId;
+					if (!writerId || selected.some((internal) => internal.nativeWriterId !== writerId))
+						throw new Error("Retirement mixes physical writer identities.");
+					const expected = {
+						registry: store
+							.readRegistry()
+							.filter(
+								(entry): entry is AgentRegistryEntry => !isIncompatibleRegistryEntry(entry) && ids.includes(entry.id),
+							),
+						history: store.readHistory().filter((entry) => ids.includes(entry.id)),
+					};
+					store.retirePrivateReferences?.(
+						writerId,
+						selected.map((internal) => ({ id: internal.record.id, owner: structuredClone(internal.record.owner) })),
+						expected,
+						(identity) =>
+							selected.some(
+								(internal) =>
+									identity.id === internal.record.id && isDeepStrictEqual(identity.owner, internal.record.owner),
+							),
+					);
+					for (const internal of selected) this.scrubRetiredInternal(internal);
+					for (const backend of new Set(selected.map((internal) => internal.executionBackend)))
+						backend.forgetRuns?.(
+							selected
+								.filter((internal) => internal.executionBackend === backend)
+								.map((internal) => internal.record.id),
+						);
+				});
+				if (result.protected.length > 0)
+					console.warn(`[pi-teams] Private data retained: ${result.protected.map((item) => item.reason).join(", ")}`);
+			} catch (error) {
+				// The durable intent may precede a failed sanitation write; never serve its old private pointers.
+				for (const internal of group) if (store.isRetiredRun?.(internal.record.id)) this.scrubRetiredInternal(internal);
+				throw error;
+			}
+		}
+	}
+
+	private async readWorkflowResult(
+		runId: string,
+		port: WorkflowArtifactHandoffPort | undefined,
+	): Promise<WorkflowArtifactHandoffResult | undefined> {
+		const artifact = port
+			? await withTimeout(port.read(runId), BACKEND_ADMISSION_TIMEOUT_MS, "Workflow output lookup")
+			: undefined;
+		if (!artifact) return undefined;
+		const manifest = parseWorkflowArtifactManifestV1(artifact.manifest);
+		if (!manifest || manifest.runId !== runId || typeof artifact.result !== "string")
+			throw new Error("Workflow output identity/version does not match the requested run.");
+		return { manifest, result: artifact.result };
+	}
+
+	private formatWorkflowResult(artifact: WorkflowArtifactHandoffResult): string {
+		return `Agent ${artifact.manifest.runId} (${artifact.manifest.run.type}) ${artifact.manifest.status}\n\n${artifact.result}`;
+	}
+
+	private async promoteWorkflowOutputs(internals: readonly RunInternals[]): Promise<void> {
+		for (const internal of internals) {
+			if (!internal.workflowArtifacts) continue;
+			const existing = this.pendingOutputHandoffs.get(internal.record.id);
+			if (existing) {
+				await existing;
+				continue;
+			}
+			const handoff = this.promoteWorkflowOutput(internal);
+			this.pendingOutputHandoffs.set(internal.record.id, handoff);
+			try {
+				await handoff;
+			} finally {
+				if (this.pendingOutputHandoffs.get(internal.record.id) === handoff)
+					this.pendingOutputHandoffs.delete(internal.record.id);
+			}
+		}
+	}
+
+	private async promoteWorkflowOutput(internal: RunInternals): Promise<void> {
+		const port = internal.workflowArtifacts;
+		if (!port) return;
+		const record = internal.record;
+		const status = record.status;
+		if (status !== "completed" && status !== "stopped" && status !== "aborted" && status !== "error")
+			throw new Error("Output handoff requires a terminal run.");
+		try {
+			const published = await this.readWorkflowResult(record.id, port);
+			const teamId = deriveTeamId(internal.nativeWriterId);
+			const completedAt = record.completedAt;
+			if (completedAt === undefined) throw new Error("Terminal run has no frozen completion timestamp.");
+			const matches = (manifest: WorkflowArtifactManifestV1): boolean =>
+				manifest.runId === record.id &&
+				manifest.sessionId === internal.nativeWriterId &&
+				manifest.teamId === teamId &&
+				manifest.status === status &&
+				manifest.startedAt === record.startedAt &&
+				manifest.completedAt === completedAt &&
+				manifest.run.type === record.type &&
+				manifest.run.description === record.description &&
+				manifest.run.teammateName === record.teammateName;
+			if (published) {
+				if (!matches(published.manifest))
+					throw new Error("Published workflow output conflicts with the frozen run identity.");
+			} else if (record.resultFile) {
+				const manifest: WorkflowArtifactManifestV1 = await port.promote({
+					runId: record.id,
+					sessionId: internal.nativeWriterId,
+					teamId,
+					status,
+					run: {
+						type: record.type,
+						description: record.description,
+						...(record.teammateName ? { teammateName: record.teammateName } : {}),
+					},
+					startedAt: record.startedAt,
+					completedAt,
+					sourcePath: record.resultFile,
+				});
+				if (!matches(manifest)) throw new Error("Workflow handoff returned a different run identity.");
+				const verified = await this.readWorkflowResult(record.id, port);
+				if (!verified || !matches(verified.manifest) || verified.manifest.artifact.sha256 !== manifest.artifact.sha256)
+					throw new Error("Workflow output handoff could not be read back durably.");
+			} else if (record.result) {
+				throw new Error("Inline output is not a complete result-file handoff.");
+			}
+			if (record.recoveryError?.startsWith("Output handoff failed:")) delete record.recoveryError;
+		} catch (error) {
+			record.recoveryError = `Output handoff failed: ${errorText(error)}; private source remains protected.`;
+			throw error;
+		}
 	}
 
 	/**
@@ -1760,6 +2408,17 @@ export class AgentManager {
 		agentId: string,
 		options: ReleaseOptions = {},
 		discardReason: "release" | "fresh" | "context-reset" | "shutdown" = "release",
+		onVerifiedDispose?: () => void,
+	): Promise<boolean> {
+		return this.observePrivateCleanup(() =>
+			this.releaseContextCore(agentId, options, discardReason, onVerifiedDispose),
+		);
+	}
+
+	private async releaseContextCore(
+		agentId: string,
+		options: ReleaseOptions,
+		discardReason: "release" | "fresh" | "context-reset" | "shutdown",
 		onVerifiedDispose?: () => void,
 	): Promise<boolean> {
 		const target = this.runs.get(agentId);
@@ -1909,10 +2568,12 @@ export class AgentManager {
 		if (!store || internals.length === 0) return;
 		const previousIds = new Set(store.readHistory().map((entry) => entry.id));
 		for (const internal of internals) {
+			if (this.rejectedPublicationIds.has(internal.record.id) || this.isPrivateRetired(internal.record.id)) continue;
 			if (!this.settings.rememberAgents && !previousIds.has(internal.record.id)) continue;
-			store.recordCompleted(
-				toHistoryEntry(internal.record, internal.cwd, this.configCwd, internal.record.completedAt ?? this.now()),
-			);
+			store.recordCompleted({
+				...toHistoryEntry(internal.record, internal.cwd, this.configCwd, internal.record.completedAt ?? this.now()),
+				...(store.writeOwnedRegistry ? { nativeWriterId: internal.nativeWriterId } : {}),
+			});
 		}
 	}
 
@@ -1942,12 +2603,20 @@ export class AgentManager {
 	}
 
 	/** Preserve hidden and incompatible rows while the remember setting is off. */
-	setPreservedRegistryEntries(entries: readonly PersistedRegistryEntry[]): void {
+	setPreservedRegistryEntries(
+		entries: readonly PersistedRegistryEntry[],
+		sessionGeneration = this.sessionGeneration,
+	): void {
+		if (sessionGeneration !== this.sessionGeneration) return;
 		this.preservedRegistryEntries = [...entries];
 	}
 
-	/** Registry rows owned by other sessions: never adopted, always preserved on rewrite. */
-	setForeignRegistryEntries(entries: readonly PersistedRegistryEntry[]): void {
+	/** Registry rows owned by other sessions: never adopted, always preserved on legacy rewrite. */
+	setForeignRegistryEntries(
+		entries: readonly PersistedRegistryEntry[],
+		sessionGeneration = this.sessionGeneration,
+	): void {
+		if (sessionGeneration !== this.sessionGeneration) return;
 		this.foreignRegistryEntries = [...entries];
 	}
 
@@ -1975,18 +2644,65 @@ export class AgentManager {
 		if (this.disposed) return;
 		this.shuttingDown = true;
 		this.admissionEpoch += 1;
-		await Promise.all([...this.teammateLocks.values()]);
+		const deadline = Date.now() + this.teardownGraceMs + SESSION_TEARDOWN_CLEANUP_TIMEOUT_MS;
 		for (const backend of this.backends) backend.setPresentationActive?.(false);
 		const active = [...this.runs.values()].filter((internal) => isActiveStatus(internal.record.status));
 		// Start every cooperative stop without waiting for its RPC acknowledgement;
-		// each independent enforcement deadline runs concurrently below.
+		// a named admission lock must not delay a stop for an already-owned child.
 		for (const internal of active) void this.stop(internal.record.id).catch(() => false);
-		await Promise.allSettled(active.map((internal) => this.enforceStopDeadline(internal, this.teardownGraceMs)));
-		// Let settlement finalization (worktree preserve, registry/history
-		// writes) finish before detaching what is left.
 		await Promise.allSettled(
-			[...this.runs.values()].map((internal) => internal.finalizePromise).filter((promise) => promise !== undefined),
+			active.map((internal) => this.enforceStopDeadline(internal, this.teardownGraceMs, deadline)),
 		);
+		const admissions = [...this.teammateLocks.entries()];
+		if (admissions.length > 0) {
+			try {
+				await withDeadline(Promise.all(admissions.map(([, lock]) => lock)), deadline, "Named teammate admission locks");
+			} catch (error) {
+				const names = admissions.map(([name]) => `@${name}`);
+				const message = `Named teammate admission did not settle during session shutdown: ${errorText(error)}; ownership receipts retained.`;
+				for (const [name] of admissions) {
+					const runtime = this.teammateRuntime.get(name);
+					if (runtime?.handle) {
+						this.teammateRuntime.setRecoveryError(name, message);
+						this.teamService?.setAvailability(name, "unavailable", message);
+					}
+					for (const internal of this.runs.values()) {
+						if (internal.record.teammateName === name) internal.record.recoveryError = message;
+					}
+				}
+				this.syncRegistry();
+				throw new Error(
+					`Session shutdown incomplete: admission lock(s) remain held for ${names.join(", ")}; replacement is fenced until cleanup can be retried.`,
+				);
+			}
+		}
+		// Let settlement finalization (worktree preserve, registry/history
+		// writes) finish before detaching what is left, but never outlive teardown.
+		try {
+			await withDeadline(
+				Promise.allSettled(
+					[...this.runs.values()]
+						.map((internal) => internal.finalizePromise)
+						.filter((promise) => promise !== undefined),
+				),
+				deadline,
+				"Run settlement finalization",
+			);
+		} catch (error) {
+			const message = `Session shutdown could not complete settlement finalization: ${errorText(error)}; recovery receipts retained.`;
+			for (const internal of this.runs.values()) {
+				if (!internal.finalizePromise) continue;
+				internal.record.recoveryError = message;
+				if (internal.record.teammateName) {
+					this.teammateRuntime.setRecoveryError(internal.record.teammateName, message);
+					this.teamService?.setAvailability(internal.record.teammateName, "unavailable", message);
+				}
+			}
+			this.syncRegistry();
+			throw new Error(
+				"Session shutdown incomplete: run finalization remains unresolved; recovery receipts are retained.",
+			);
+		}
 		const unsettled = [...this.runs.values()].filter((internal) => isActiveStatus(internal.record.status));
 		if (unsettled.length > 0) {
 			for (const internal of unsettled) {
@@ -2008,7 +2724,11 @@ export class AgentManager {
 		for (const runtime of this.teammateRuntime.values()) {
 			if (!runtime.backend || !runtime.handle) {
 				try {
-					await this.teamService?.discardPending(runtime.name, "context-reset");
+					await withDeadline(
+						Promise.resolve().then(() => this.teamService?.discardPending(runtime.name, "context-reset")),
+						deadline,
+						`Pending assignment cleanup for @${runtime.name}`,
+					);
 				} catch (error) {
 					const message = `Pending mailbox cleanup failed during session shutdown: ${errorText(error)}`;
 					this.teammateRuntime.setRecoveryError(runtime.name, message);
@@ -2040,13 +2760,39 @@ export class AgentManager {
 				}
 			});
 		}
-		for (let i = 0; i < idleCleanup.length; i += 4)
-			await Promise.all(idleCleanup.slice(i, i + 4).map((cleanup) => cleanup()));
-		for (const internal of this.runs.values()) {
-			if (internal.record.teammateName === undefined && this.liveResource(internal)) {
-				await this.disposeTerminalChild(internal);
-				if (this.liveResource(internal)) retainedRunIds.add(internal.record.id);
+		try {
+			for (let i = 0; i < idleCleanup.length; i += 4)
+				await withDeadline(
+					Promise.all(idleCleanup.slice(i, i + 4).map((cleanup) => cleanup())),
+					deadline,
+					"Idle teammate cleanup",
+				);
+			for (const internal of this.runs.values()) {
+				if (internal.record.teammateName === undefined && this.liveResource(internal)) {
+					await withDeadline(
+						this.disposeTerminalChild(internal),
+						deadline,
+						`Terminal child disposal for ${internal.record.id}`,
+					);
+					if (this.liveResource(internal)) retainedRunIds.add(internal.record.id);
+				}
 			}
+		} catch (error) {
+			pendingCleanupFailed = true;
+			const message = `Session shutdown could not verify child disposal: ${errorText(error)}; ownership receipts retained.`;
+			for (const internal of this.runs.values()) {
+				if (!this.liveResource(internal)) continue;
+				internal.record.recoveryError = message;
+				if (internal.record.teammateName) {
+					this.teammateRuntime.setRecoveryError(internal.record.teammateName, message);
+					this.teamService?.setAvailability(internal.record.teammateName, "unavailable", message);
+				}
+				retainedRunIds.add(internal.record.id);
+			}
+			this.syncRegistry();
+			throw new Error(
+				"Session shutdown incomplete: child disposal remains uncertain; ownership receipts are retained.",
+			);
 		}
 		if (retainedRunIds.size > 0 || pendingCleanupFailed) {
 			this.syncRegistry();
@@ -2054,6 +2800,17 @@ export class AgentManager {
 				`Session shutdown incomplete: child cleanup is unconfirmed for ${[...retainedRunIds].join(", ")}. Retry cleanup before switching sessions.`,
 			);
 		}
+		await withDeadline(this.promoteWorkflowOutputs([...this.runs.values()]), deadline, "Workflow output handoff");
+		await withDeadline(
+			Promise.all([...this.sessionShutdownFinalizers].map((finalize) => Promise.resolve().then(finalize))),
+			deadline,
+			"Session task settlement finalization",
+		);
+		await withDeadline(
+			Promise.allSettled([...this.teammateShutdownOperations.values()]),
+			deadline,
+			"Teammate shutdown finalization",
+		);
 		for (const internal of this.runs.values()) {
 			this.detachBudgetWatch(internal);
 			internal.unsubscribeBackend?.();
@@ -2071,10 +2828,12 @@ export class AgentManager {
 		this.presentationListeners.clear();
 		this.queue = [];
 		this.runningSlots = 0;
+		this.retiredRunIds.clear();
 	}
 	// -- internals -------------------------------------------------------------
 
 	private applyEvent(internal: RunInternals, event: AgentRunEvent): void {
+		if (this.isPrivateRetired(internal.record.id)) return;
 		const record = internal.record;
 		let next: AgentRunStatus;
 		try {
@@ -2092,6 +2851,7 @@ export class AgentManager {
 			if (event.resultOriginalLength !== undefined) record.resultOriginalLength = event.resultOriginalLength;
 			else delete record.resultOriginalLength;
 		}
+		if (event.type === "stop" && event.resultFile !== undefined) record.resultFile = event.resultFile;
 		if (event.type === "fail") record.error = event.error ?? "unknown failure";
 		if (!isTerminalStatus(next)) return;
 
@@ -2102,6 +2862,7 @@ export class AgentManager {
 			delete record.budgetSeconds;
 		}
 		record.completedAt = this.now();
+		internal.resourceBudget?.markRunSettled(record.id);
 		this.detachBudgetWatch(internal);
 		// Keep observing resource loss after native settlement until the child is released.
 		this.registry.releaseSnapshot(record.id);
@@ -2142,6 +2903,55 @@ export class AgentManager {
 		});
 	}
 
+	private fenceRejectedPublication(internal: RunInternals, error: unknown): string {
+		const id = internal.record.id;
+		this.rejectedPublicationIds.add(id);
+		const message = `Initial registry publication rejected for run "${id}": ${errorText(error)}`;
+		this.setPublicationRecoveryError(internal, message);
+		return message;
+	}
+
+	private setPublicationRecoveryError(internal: RunInternals, message: string): void {
+		internal.record.recoveryError = message;
+		const name = internal.record.teammateName;
+		if (name === undefined) return;
+		this.teammateRuntime.setRecoveryError(name, message);
+		try {
+			this.teamService?.setAvailability(name, "unavailable", message);
+		} catch (error) {
+			internal.record.recoveryError = `${message}; availability persistence failed: ${errorText(error)}`;
+			this.blockAdmissions(internal.record.recoveryError);
+		}
+	}
+
+	private async recoverRejectedInitialPublication(internal: RunInternals, error: unknown): Promise<void> {
+		const publicationError = this.fenceRejectedPublication(internal, error);
+		// Mailbox assignments borrow the retained teammate child. Never terminate
+		// that shared context as cleanup for a rejected projection.
+		if (internal.plan.kind === "mailbox") {
+			this.blockAdmissions(publicationError);
+			return;
+		}
+
+		void this.stop(internal.record.id).catch(() => false);
+		try {
+			await this.enforceStopDeadline(internal, 0, undefined, {
+				waitForLaunchReady: false,
+				requireVerifiedExit: true,
+			});
+			if (!internal.childExited || !isTerminalStatus(internal.record.status))
+				throw new Error("enforcement returned without verified child exit and a terminal observation");
+		} catch (cleanupError) {
+			const message =
+				`${publicationError}; child cleanup is unverified and the owned process receipt is retained: ` +
+				errorText(cleanupError);
+			this.setPublicationRecoveryError(internal, message);
+			this.blockAdmissions(internal.record.recoveryError ?? message);
+			return;
+		}
+		if (internal.record.recoveryError === publicationError) delete internal.record.recoveryError;
+	}
+
 	private async startRun(internal: RunInternals): Promise<void> {
 		const ready = Promise.withResolvers<void>();
 		internal.launchReady = ready.promise;
@@ -2150,6 +2960,17 @@ export class AgentManager {
 			ready.resolve();
 			return;
 		}
+		if (this.shuttingDown || this.disposed || internal.admissionEpoch !== this.admissionEpoch) {
+			this.queue = this.queue.filter((id) => id !== internal.record.id);
+			this.applyEvent(internal, { type: "stop" });
+			ready.resolve();
+			return;
+		}
+		const assertCurrentAdmission = (): void => {
+			this.assertAdmission?.();
+			if (this.shuttingDown || this.disposed || internal.admissionEpoch !== this.admissionEpoch)
+				throw new Error("AgentManager session changed before child startup");
+		};
 		this.queue = this.queue.filter((id) => id !== internal.record.id);
 		this.applyEvent(internal, { type: "start" });
 		this.emit(internal.record, "started");
@@ -2162,6 +2983,7 @@ export class AgentManager {
 
 			let handle: AgentBackendHandle;
 			if (internal.plan.kind === "mailbox") {
+				assertCurrentAdmission();
 				if (!internal.record.handle || !backend.admitAssignment)
 					throw new Error("Mailbox assignment admission is unavailable");
 				handle = internal.record.handle;
@@ -2169,13 +2991,18 @@ export class AgentManager {
 				await backend.admitAssignment(handle);
 				handleCommitted = true;
 			} else if (internal.plan.kind === "assignment") {
+				assertCurrentAdmission();
 				if (!backend.assign) throw new Error("Teammate assignment is unavailable");
 				const snapshot = this.registry.getActiveSnapshot(internal.record.id);
 				if (!snapshot) throw new Error("Assignment snapshot is unavailable");
-				if (internal.record.model && backend.controlFocus)
+				if (internal.record.model && backend.controlFocus) {
 					await backend.controlFocus(internal.plan.handle, { type: "model", model: internal.record.model });
-				if (snapshot.resolved.thinking !== undefined && backend.controlFocus)
+					assertCurrentAdmission();
+				}
+				if (snapshot.resolved.thinking !== undefined && backend.controlFocus) {
 					await backend.controlFocus(internal.plan.handle, { type: "thinking", thinking: snapshot.resolved.thinking });
+					assertCurrentAdmission();
+				}
 				this.beginBudgetClocks(internal);
 				handle = await backend.assign(internal.plan.handle, {
 					runId: internal.record.id,
@@ -2184,6 +3011,7 @@ export class AgentManager {
 					graceTurns: this.settings.graceTurns,
 				});
 			} else if (internal.plan.kind === "resume") {
+				assertCurrentAdmission();
 				// Clocks start here — after admission/queue prep, immediately before
 				// the resume call itself.
 				this.beginBudgetClocks(internal);
@@ -2203,6 +3031,7 @@ export class AgentManager {
 					internal.record.worktree = info;
 					internal.cwd = info.path;
 				}
+				assertCurrentAdmission();
 				// Clocks start here — after admission/queue/worktree prep, immediately
 				// before the launch call itself.
 				this.beginBudgetClocks(internal);
@@ -2220,6 +3049,12 @@ export class AgentManager {
 					...(internal.worktreeInfo !== undefined ? { worktreeInfo: internal.worktreeInfo } : {}),
 					...(internal.record.sessionFile !== undefined ? { sessionFile: internal.record.sessionFile } : {}),
 				});
+			}
+			try {
+				this.syncRegistry();
+			} catch (publicationError) {
+				await this.recoverRejectedInitialPublication(internal, publicationError);
+				return;
 			}
 			this.connectBudgetOutput(internal);
 			if (internal.pendingBudgetStop !== undefined) {
@@ -2249,8 +3084,8 @@ export class AgentManager {
 			}
 			this.observeAssignments(internal);
 
-			this.syncRegistry();
 			ready.resolve();
+			if (this.shuttingDown) void this.stop(internal.record.id).catch(() => false);
 			await this.reconcileBackendStatus(internal, await backend.status(handle));
 
 			await this.flushPendingControls(internal);
@@ -2267,6 +3102,12 @@ export class AgentManager {
 						cwd: internal.cwd,
 						...(internal.worktreeInfo !== undefined ? { worktreeInfo: internal.worktreeInfo } : {}),
 					});
+				}
+				try {
+					this.syncRegistry();
+				} catch (publicationError) {
+					await this.recoverRejectedInitialPublication(internal, publicationError);
+					return;
 				}
 			}
 			if (internal.plan.kind === "mailbox" && internal.record.handle !== undefined && internal.backend) {
@@ -2393,17 +3234,25 @@ export class AgentManager {
 	private adoptMailboxAssignment(source: RunInternals, runId: string): void {
 		const name = source.record.teammateName;
 		if (name === undefined) return;
-		void this.withTeammateLock(name, async () => this.adoptMailboxAssignmentCore(source, runId)).catch(
-			(error: unknown) => {
-				const message = `Mailbox assignment admission failed: ${errorText(error)}`;
-				this.teammateRuntime.setRecoveryError(name, message);
-				this.teamService?.setAvailability(name, "unavailable", message);
+		void this.withTeammateLock(name, async () => {
+			if (source.workflowArtifacts && (await this.readWorkflowResult(runId, source.workflowArtifacts)))
+				throw new Error(`Cannot adopt run "${runId}": workflow output already exists.`);
+			this.adoptMailboxAssignmentCore(source, runId);
+		}).catch((error: unknown) => {
+			const message = `Mailbox assignment admission failed: ${errorText(error)}`;
+			this.teammateRuntime.setRecoveryError(name, message);
+			this.teamService?.setAvailability(name, "unavailable", message);
+			if (this.rejectedPublicationIds.has(runId)) return;
+			try {
 				this.syncRegistry();
-			},
-		);
+			} catch (publicationError) {
+				this.blockAdmissions(`Mailbox assignment recovery publication rejected: ${errorText(publicationError)}`);
+			}
+		});
 	}
 
 	private adoptMailboxAssignmentCore(source: RunInternals, runId: string): void {
+		this.assertAdmission?.();
 		const name = source.record.teammateName;
 		if (name === undefined) return;
 		const runtime = this.teammateRuntime.get(name);
@@ -2440,16 +3289,16 @@ export class AgentManager {
 			this.runs.has(runId)
 		)
 			return;
+		this.assertRunIdAvailable(runId);
+		const resourceBudget = this.resourceBudget;
+		resourceBudget?.reserveRunNow(runId);
 		const handle: AgentBackendHandle = { kind: "process", handle: runId };
 		const teammateName = name;
 		const backend = runtimeResource.backend;
-		source.unsubscribeAssignments?.();
-		delete source.unsubscribeAssignments;
-		source.unsubscribePresentation?.();
-		delete source.unsubscribePresentation;
-		delete source.presentationHandle;
-		delete source.record.handle;
-		delete source.backend;
+		// Keep the last published control receipt until its replacement is durable.
+		const previousResourceOwner = owner ?? source;
+		previousResourceOwner.record.handle = runtimeResource.handle;
+		previousResourceOwner.backend = backend;
 		const previous = source.record;
 		const now = this.now();
 		const record: AgentRun = {
@@ -2484,6 +3333,14 @@ export class AgentManager {
 		const { promise: settle, resolve: resolveSettle } = Promise.withResolvers<AgentRun>();
 		const internal: RunInternals = {
 			record,
+			admissionEpoch: this.admissionEpoch,
+			sessionGeneration: this.sessionGeneration,
+			nativeWriterId: this.activeSessionId,
+			executionBackend: backend,
+			...(resourceBudget ? { resourceBudget } : {}),
+			...(source.causalTrace ? { causalTrace: source.causalTrace } : {}),
+			...(this.runtimeRetirement ? { runtimeRetirement: this.runtimeRetirement } : {}),
+			...(this.workflowArtifacts ? { workflowArtifacts: this.workflowArtifacts } : {}),
 			backend,
 			cwd: source.cwd,
 			settle,
@@ -2496,6 +3353,7 @@ export class AgentManager {
 			...(source.worktreeInfo !== undefined ? { worktreeInfo: { ...source.worktreeInfo } } : {}),
 		};
 		this.runs.set(runId, internal);
+		internal.causalTrace?.run(record, "queued");
 		this.teammateRuntime.setChild(teammateName, {
 			currentRunId: runId,
 			backend,
@@ -2507,7 +3365,21 @@ export class AgentManager {
 		this.teammateRuntime.setState(teammateName, "busy");
 		this.teamService?.setLifecycle(teammateName, "busy");
 		this.queue.push(runId);
-		this.syncRegistry();
+		try {
+			this.syncRegistry();
+		} catch (publicationError) {
+			this.recoverRejectedInitialPublication(internal, publicationError).catch((recoveryError: unknown) => {
+				this.blockAdmissions(`Mailbox publication recovery failed: ${errorText(recoveryError)}`);
+			});
+			return;
+		}
+		source.unsubscribeAssignments?.();
+		delete source.unsubscribeAssignments;
+		source.unsubscribePresentation?.();
+		delete source.unsubscribePresentation;
+		delete source.presentationHandle;
+		delete previousResourceOwner.record.handle;
+		delete previousResourceOwner.backend;
 		this.drainQueue();
 	}
 
@@ -2522,10 +3394,16 @@ export class AgentManager {
 	}
 
 	private async reconcileBackendStatus(internal: RunInternals, status: BackendStatus): Promise<void> {
+		return this.observePrivateCleanup(() => this.reconcileBackendStatusCore(internal, status));
+	}
+
+	private async reconcileBackendStatusCore(internal: RunInternals, status: BackendStatus): Promise<void> {
+		if (this.isPrivateRetired(internal.record.id)) return;
 		const record = internal.record;
+		if (status.processExited) internal.processExited = true;
 		if (status.childExited) internal.childExited = true;
 		if (isTerminalStatus(record.status)) {
-			if (status.childExited) {
+			if (status.childExited || status.processExited) {
 				await internal.finalizePromise;
 				await this.disposeTerminalChild(internal);
 				return;
@@ -2550,6 +3428,7 @@ export class AgentManager {
 
 			const settlePersistedTerminal = async (): Promise<void> => {
 				await this.preserveWorktree(internal);
+				if (this.isPrivateRetired(record.id)) return;
 				if (status.sessionFile !== undefined) {
 					record.sessionFile = status.sessionFile;
 					if (record.teammateName !== undefined)
@@ -2575,6 +3454,7 @@ export class AgentManager {
 						break;
 					case "stopped":
 						record.status = "stopped";
+						if (status.resultFile !== undefined) record.resultFile = status.resultFile;
 						break;
 					case "failed":
 					case "timeout":
@@ -2615,9 +3495,11 @@ export class AgentManager {
 			if (record.status === "queued") this.applyEvent(internal, { type: "start" });
 			if (record.status === "starting") this.applyEvent(internal, { type: "launched" });
 		}
-		if (metadataChanged || status.usage !== undefined || status.turns !== undefined || status.toolUses !== undefined) {
-			this.syncRegistry();
-		}
+		const progressChanged =
+			metadataChanged || status.usage !== undefined || status.turns !== undefined || status.toolUses !== undefined;
+		const namedConnectionUpdate =
+			record.teammateName !== undefined && (status.state === "running" || status.state === "disconnected");
+		if (progressChanged && !namedConnectionUpdate) this.syncRegistry();
 
 		if (status.state === "disconnected") {
 			if (record.teammateName !== undefined) {
@@ -2633,10 +3515,13 @@ export class AgentManager {
 		if (status.state === "starting") return;
 		if (status.state === "running") {
 			if (record.teammateName !== undefined) {
+				const recovered =
+					this.teammateRuntime.get(record.teammateName)?.recoveryError !== undefined ||
+					record.recoveryError?.startsWith("Teammate connection unavailable:") === true;
 				this.teammateRuntime.clearRecoveryError(record.teammateName);
 				if (record.recoveryError?.startsWith("Teammate connection unavailable:")) delete record.recoveryError;
 				this.teamService?.setAvailability(record.teammateName, "available");
-				this.syncRegistry();
+				if (progressChanged || recovered) this.syncRegistry();
 			}
 			await this.flushPendingControls(internal);
 			return;
@@ -2655,7 +3540,10 @@ export class AgentManager {
 					});
 					break;
 				case "stopped":
-					this.applyEvent(internal, { type: "stop" });
+					this.applyEvent(internal, {
+						type: "stop",
+						...(status.resultFile !== undefined ? { resultFile: status.resultFile } : {}),
+					});
 					break;
 				case "failed":
 				case "timeout":
@@ -2674,7 +3562,7 @@ export class AgentManager {
 	}
 
 	private drainQueue(): void {
-		if (this.shuttingDown || this.disposed) return;
+		if (this.shuttingDown || this.disposed || this.admissionBlockReason) return;
 		while (this.queue.length > 0 && this.runningSlots < this.maxConcurrent) {
 			const id = this.queue.shift();
 			if (id === undefined) break;
@@ -2702,6 +3590,10 @@ export class AgentManager {
 	}
 
 	private async finalizeTerminalRun(internal: RunInternals): Promise<void> {
+		return this.observePrivateCleanup(() => this.finalizeTerminalRunCore(internal));
+	}
+
+	private async finalizeTerminalRunCore(internal: RunInternals): Promise<void> {
 		this.persistCompletedHistory([internal]);
 		// The runtime owns a named teammate's settled child/context. The run keeps
 		// only outcome artifacts; registry rows project the runtime's receipt.
@@ -2710,6 +3602,7 @@ export class AgentManager {
 		const runtime = name !== undefined ? this.teammateRuntime.get(name) : undefined;
 		if (
 			!internal.childExited &&
+			!internal.processExited &&
 			name !== undefined &&
 			runtime?.currentRunId === internal.record.id &&
 			runtime.handle &&
@@ -2778,6 +3671,10 @@ export class AgentManager {
 	}
 
 	private async disposeTerminalRuns(linked: readonly RunInternals[]): Promise<void> {
+		return this.observePrivateCleanup(() => this.disposeTerminalRunsCore(linked));
+	}
+
+	private async disposeTerminalRunsCore(linked: readonly RunInternals[]): Promise<void> {
 		const representative = linked.find((internal) => internal.backend && internal.record.handle);
 		if (!representative?.backend || !representative.record.handle) return;
 		if (linked.some((internal) => isActiveStatus(internal.record.status))) return;
@@ -2821,22 +3718,62 @@ export class AgentManager {
 		const store = this.registryStore;
 		if (!store || !this.settings.rememberAgents) return;
 		for (const internal of internals) {
-			if (!isTerminalStatus(internal.record.status)) continue;
+			if (
+				this.rejectedPublicationIds.has(internal.record.id) ||
+				this.isPrivateRetired(internal.record.id) ||
+				!isTerminalStatus(internal.record.status)
+			)
+				continue;
 			// History is for inspection and cold resume, not a live-process
 			// registry. The child bootstrap and JSONL remain on disk separately.
-			store.recordCompleted(
-				toHistoryEntry(internal.record, internal.cwd, this.configCwd, internal.record.completedAt ?? this.now()),
-			);
+			store.recordCompleted({
+				...toHistoryEntry(internal.record, internal.cwd, this.configCwd, internal.record.completedAt ?? this.now()),
+				...(store.writeOwnedRegistry ? { nativeWriterId: internal.nativeWriterId } : {}),
+			});
 		}
 	}
 
-	private syncRegistry(): void {
+	private assertRunIdAvailable(id: string): void {
+		if (
+			this.rejectedPublicationIds.has(id) ||
+			this.isPrivateRetired(id) ||
+			this.runs.has(id) ||
+			this.registryEntryIds([
+				...this.preservedRegistryEntries,
+				...this.foreignRegistryEntries,
+				...(this.registryStore?.readRegistry() ?? []),
+			]).has(id) ||
+			this.registryStore?.readHistory().some((entry) => entry.id === id)
+		)
+			throw new Error(`Cannot allocate run "${id}": the ID already exists or is read-only.`);
+	}
+
+	private registryEntryIds(entries: readonly PersistedRegistryEntry[]): Set<string> {
+		return new Set(
+			entries.flatMap((entry) => {
+				if (!isIncompatibleRegistryEntry(entry)) return [entry.id];
+				const raw = entry.raw;
+				return typeof raw === "object" && raw !== null && "id" in raw && typeof raw.id === "string" ? [raw.id] : [];
+			}),
+		);
+	}
+
+	/** Persist this manager's current snapshot within its frozen session scope. */
+	private syncRegistry(sessionGeneration = this.sessionGeneration): void {
+		if (sessionGeneration !== this.sessionGeneration) return;
 		const store = this.registryStore;
 		if (!store) return;
 		const entries: PersistedRegistryEntry[] = [];
 		const persistedIds = new Set<string>();
 		for (const internal of this.runs.values()) {
-			if (!internal.backend || !internal.record.handle) continue;
+			if (
+				internal.sessionGeneration !== this.sessionGeneration ||
+				this.rejectedPublicationIds.has(internal.record.id) ||
+				this.isPrivateRetired(internal.record.id) ||
+				!internal.backend ||
+				!internal.record.handle
+			)
+				continue;
 			const entry = toRegistryEntry(internal.record, internal.cwd, this.configCwd, this.projectHandle(internal));
 			if (entry.handle !== undefined) {
 				entries.push(entry);
@@ -2844,10 +3781,17 @@ export class AgentManager {
 			}
 		}
 		for (const runtime of this.teammateRuntime.values()) {
-			if (!runtime.backend || !runtime.handle || !runtime.currentRunId || persistedIds.has(runtime.currentRunId))
+			if (
+				!runtime.backend ||
+				!runtime.handle ||
+				!runtime.currentRunId ||
+				this.rejectedPublicationIds.has(runtime.currentRunId) ||
+				this.isPrivateRetired(runtime.currentRunId) ||
+				persistedIds.has(runtime.currentRunId)
+			)
 				continue;
 			const owner = this.runs.get(runtime.currentRunId);
-			if (!owner) continue;
+			if (!owner || owner.sessionGeneration !== this.sessionGeneration) continue;
 			const projected: AgentRun = {
 				...owner.record,
 				handle: runtime.handle,
@@ -2861,6 +3805,26 @@ export class AgentManager {
 				persistedIds.add(entry.id);
 			}
 		}
+		if (store.writeOwnedRegistry) {
+			const readOnlyIds = this.registryEntryIds(this.preservedRegistryEntries);
+			const writable = entries
+				.filter((entry): entry is AgentRegistryEntry => !isIncompatibleRegistryEntry(entry))
+				.map((entry) => ({ ...entry, nativeWriterId: this.activeSessionId }));
+			for (const entry of writable)
+				if (readOnlyIds.has(entry.id))
+					throw new Error(`Cannot persist run "${entry.id}": a preserved receipt is read-only.`);
+			const emittedIdentities = writable.map((entry) => ({ id: entry.id, owner: { ...entry.owner } }));
+			const managedRows = [
+				...this.managedRegistryIdentities.filter(
+					(identity) => !readOnlyIds.has(identity.id) && !this.rejectedPublicationIds.has(identity.id),
+				),
+				...emittedIdentities,
+			];
+			store.writeOwnedRegistry(this.activeSessionId, writable, managedRows);
+			this.managedRegistryIdentities = emittedIdentities;
+			return;
+		}
+
 		for (const preserved of this.preservedRegistryEntries) {
 			if (isIncompatibleRegistryEntry(preserved)) {
 				entries.push(preserved);
@@ -2877,6 +3841,9 @@ export class AgentManager {
 				entries.push(preserved);
 			}
 		}
+
+		// Compatibility only: legacy custom stores retain their former single-owner
+		// whole-snapshot behavior. They do not provide cross-process atomicity.
 		for (const foreign of this.foreignRegistryEntries) {
 			if (isIncompatibleRegistryEntry(foreign)) {
 				entries.push(foreign);

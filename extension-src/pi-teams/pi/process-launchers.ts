@@ -22,7 +22,7 @@ const HERDR_ENV_VAR = "HERDR_ENV";
 const HERDR_PANE_ID_VAR = "HERDR_PANE_ID";
 const HERDR_SOCKET_PATH_VAR = "HERDR_SOCKET_PATH";
 
-function createDefaultCommandRunner(): LauncherCommandRunner {
+function createDefaultCommandRunner(timeoutMs = 15_000): LauncherCommandRunner {
 	return {
 		run(command, args, options = {}) {
 			const { promise, resolve, reject } = Promise.withResolvers<{ stdout: string; stderr: string }>();
@@ -36,7 +36,7 @@ function createDefaultCommandRunner(): LauncherCommandRunner {
 					maxBuffer: 4 * 1024 * 1024,
 					// Bounded probes: a wedged PowerShell/CIM or CLI query must never hang
 					// alive()/terminate() — or budget enforcement — indefinitely.
-					timeout: 15_000,
+					timeout: timeoutMs,
 				},
 				(error, stdout, stderr) => {
 					if (error) {
@@ -986,6 +986,10 @@ function unixHeadlessLauncher(runner: LauncherCommandRunner, spawnProcess: typeo
 				throw error;
 			}
 		},
+		async recoverForCleanup(handle) {
+			// Only a complete, freshly reverified birth/owner identity may cross the recovery boundary.
+			return (await this.alive(handle).catch(() => undefined)) === true ? structuredClone(handle) : undefined;
+		},
 		async alive(handle) {
 			validateHandle(handle, "headless");
 			if (!handle.pid || !handle.identity?.startTime || !handle.identity.ownerToken)
@@ -1137,6 +1141,10 @@ function windowsHeadlessLauncher(runner: LauncherCommandRunner, spawnProcess: ty
 				throw error;
 			}
 		},
+		async recoverForCleanup(handle) {
+			// Only a complete, freshly reverified birth/owner identity may cross the recovery boundary.
+			return (await this.alive(handle).catch(() => undefined)) === true ? structuredClone(handle) : undefined;
+		},
 		async alive(handle) {
 			validateHandle(handle, "headless");
 			if (!handle.pid || !handle.identity?.creationDate || !handle.identity.ownerToken)
@@ -1225,6 +1233,46 @@ function windowsHeadlessLauncher(runner: LauncherCommandRunner, spawnProcess: ty
 			throw new Error("Timed out confirming the forced headless process exit");
 		},
 	};
+}
+
+export type ProcessBirthProbe = { state: "live"; birthId: string } | { state: "dead" } | { state: "unknown" };
+
+/** Read-only same-host instance identity for session leases; never signals or adopts a process. */
+export async function probeProcessBirth(
+	pid: number,
+	options: {
+		runner?: LauncherCommandRunner;
+		platform?: NodeJS.Platform;
+		isAlive?: (pid: number) => boolean | undefined;
+	} = {},
+): Promise<ProcessBirthProbe> {
+	if (!Number.isSafeInteger(pid) || pid <= 0) throw new TypeError("Invalid process identity PID");
+	const alive = (options.isAlive ?? processExists)(pid);
+	if (alive === false) return { state: "dead" };
+	if (alive !== true) return { state: "unknown" };
+	const runner = options.runner ?? createDefaultCommandRunner(1_000);
+	if ((options.platform ?? process.platform) === "win32") {
+		const identity = await readWindowsProcessIdentity(runner, pid);
+		if (!identity) return { state: "unknown" };
+		const epoch = /^\/Date\((-?\d+)\)\/$/.exec(identity.creationDate);
+		const milliseconds = epoch
+			? Number(epoch[1])
+			: /(?:Z|[+-]\d\d:\d\d)$/.test(identity.creationDate)
+				? Date.parse(identity.creationDate)
+				: NaN;
+		return Number.isFinite(milliseconds)
+			? { state: "live", birthId: `win32-utc:${milliseconds}` }
+			: { state: "unknown" };
+	}
+	const stableRunner: LauncherCommandRunner = {
+		run: (command, args, settings) =>
+			runner.run(command, args, {
+				...settings,
+				env: { ...process.env, ...settings?.env, LC_ALL: "C", TZ: "UTC" },
+			}),
+	};
+	const started = await readProcessStart(stableRunner, pid);
+	return started ? { state: "live", birthId: `posix-utc:${started}` } : { state: "unknown" };
 }
 
 export function createProcessLaunchers(options: ProcessLauncherOptions = {}): readonly ProcessLauncher[] {

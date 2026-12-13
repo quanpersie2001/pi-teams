@@ -1,7 +1,15 @@
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	CHILD_PROTOCOL_VERSION,
+	decodeChildFrame,
+	encodeChildFrame,
+	isRecord,
+} from "../../extension-src/pi-teams/domain/child-protocol.js";
 import type { TranscriptItem } from "../../extension-src/pi-teams/domain/transcript.js";
 import {
 	type ChildBridgeHandle,
@@ -53,6 +61,72 @@ function createDeferred() {
 	return { promise, resolve };
 }
 
+function createBridgeHost(dir: string, prompt: (text: string) => Promise<void> = async () => {}): ChildBridgeHost {
+	return {
+		getSessionFile: () => join(dir, "sessions", "native.jsonl"),
+		getTranscript: () => [],
+		getFocus: () => ({ cwd: dir, thinking: "off", capabilities: { models: [], thinking: ["off"], commands: [] } }),
+		controlFocus: async () => {},
+		prompt,
+		steer: async () => {},
+		abort: async () => {},
+		shutdown: async () => {},
+	};
+}
+
+async function sendRawChildRequest(
+	socketPath: string,
+	childId: string,
+	token: string,
+	method: string,
+	params: Record<string, unknown>,
+	dropReply = false,
+): Promise<unknown> {
+	const helloId = `raw-hello-${randomUUID()}`;
+	const requestId = `raw-request-${randomUUID()}`;
+	return new Promise<unknown>((resolve, reject) => {
+		const socket = connectSocket(socketPath);
+		let buffer = Buffer.alloc(0);
+		let settled = false;
+		const finish = (error?: Error, value?: unknown): void => {
+			if (settled) return;
+			settled = true;
+			socket.destroy();
+			if (error) reject(error);
+			else resolve(value);
+		};
+		socket.on("connect", () => {
+			socket.write(
+				encodeChildFrame({
+					id: helloId,
+					method: "hello",
+					params: { protocolVersion: CHILD_PROTOCOL_VERSION, childId, token },
+				}),
+			);
+		});
+		socket.on("data", (chunk) => {
+			buffer = Buffer.concat([buffer, chunk]);
+			let newline = buffer.indexOf(10);
+			while (newline !== -1) {
+				const line = buffer.subarray(0, newline);
+				buffer = buffer.subarray(newline + 1);
+				const reply = decodeChildFrame(line);
+				if (!isRecord(reply) || typeof reply.id !== "string") return finish(new Error("Malformed raw child reply"));
+				if (reply.id === helloId) {
+					socket.write(encodeChildFrame({ id: requestId, method, params }));
+				} else if (reply.id === requestId) {
+					return finish(undefined, dropReply ? undefined : reply);
+				}
+				newline = buffer.indexOf(10);
+			}
+		});
+		socket.on("error", (error) => finish(error));
+		socket.on("close", () => {
+			if (!settled) finish(new Error("Raw child socket closed before its reply"));
+		});
+	});
+}
+
 describe("child bridge over an owner-only Unix socket", () => {
 	it("deduplicates reconnect retries and preserves run, transcript, and shutdown state", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "teams-bridge-"));
@@ -70,6 +144,8 @@ describe("child bridge over an owner-only Unix socket", () => {
 			promptMode: "append" as const,
 		};
 		expect(parseChildBootstrap({ ...bootstrap, thinking: "high" }).thinking).toBe("high");
+		expect(parseChildBootstrap({ ...bootstrap, disableCacheWarming: true }).disableCacheWarming).toBe(true);
+		expect(() => parseChildBootstrap({ ...bootstrap, disableCacheWarming: "yes" })).toThrow(/boolean/);
 		expect(() => parseChildBootstrap({ ...bootstrap, thinking: "instant" })).toThrow(
 			"thinking must be a supported Pi thinking level",
 		);
@@ -210,12 +286,14 @@ describe("child bridge over an owner-only Unix socket", () => {
 			status: "completed",
 			resultTruncated: true,
 			resultOriginalLength: longAnswer.length,
-			resultFile: join(dir, "sessions", "result.md"),
+			resultFile: join(dir, "sessions", "runs", createHash("sha256").update("run-a").digest("hex"), "result.md"),
 		});
 		// Full-result channel: the artifact carries the uncapped answer even
 		// though the inline outcome copy is preview-bounded.
-		expect(readFileSync(join(dir, "sessions", "result.md"), "utf8")).toBe(longAnswer);
-		expect(statSync(join(dir, "sessions", "result.md")).mode & 0o777).toBe(0o600);
+		const firstResultFile = completed.lastOutcome?.resultFile;
+		if (!firstResultFile) throw new Error("Completed outcome omitted its result artifact");
+		expect(readFileSync(firstResultFile, "utf8")).toBe(longAnswer);
+		expect(statSync(firstResultFile).mode & 0o777).toBe(0o600);
 		expect(completed.transcript.items.at(-1)?.metadata).toMatchObject({
 			truncated: true,
 			originalLength: longAnswer.length,
@@ -299,6 +377,7 @@ describe("child bridge over an owner-only Unix socket", () => {
 				getAvailable: () => [model],
 			},
 			sessionManager: {
+				getSessionId: () => "native-auth-session",
 				getSessionFile: () => bootstrap.sessionFile,
 				buildContextEntries: () => [],
 				getEntries: () => entries,
@@ -334,6 +413,7 @@ describe("child bridge over an owner-only Unix socket", () => {
 		expect(failed.focus).toMatchObject({
 			model: { provider: "anthropic", id: "claude-test", name: "Native selected", reasoning: true },
 			stats: { tokens: { input: 7, output: 3, cacheRead: 2, cacheWrite: 1, total: 13 }, cost: 0.125 },
+			sessionUsage: { sourceId: expect.stringMatching(/^native:[a-f0-9]{64}$/), tokensComplete: true, cost: 0.125 },
 		});
 		expect(failed.lastOutcome).toMatchObject({
 			runId: "missing-auth",
@@ -395,6 +475,119 @@ describe("child bridge over an owner-only Unix socket", () => {
 		const pending = client.connect();
 		client.disconnect();
 		await expect(pending).rejects.toMatchObject({ code: "disconnected" });
+	});
+});
+
+describe("per-assignment result artifacts", () => {
+	it("does not overwrite a first-run artifact when a new child repeats its runId", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-cold-result-"));
+		tempDir = dir;
+		const sessionDir = join(dir, "sessions");
+		const sessionFile = join(sessionDir, "native.jsonl");
+		const baseBootstrap = {
+			token: TOKEN,
+			sessionDir,
+			sessionFile,
+			cwd: dir,
+			configCwd: dir,
+			systemPrompt: "",
+			promptMode: "append" as const,
+		};
+		const host: ChildBridgeHost = {
+			getSessionFile: () => sessionFile,
+			getTranscript: () => [],
+			getFocus: () => ({ cwd: dir, thinking: "off", capabilities: { models: [], thinking: ["off"], commands: [] } }),
+			controlFocus: async () => {},
+			prompt: async () => {},
+			steer: async () => {},
+			abort: async () => {},
+			shutdown: async () => {},
+		};
+		const first = await startChildBridge(
+			{ ...baseBootstrap, childId: "cold-result-a", socketPath: join(dir, "first.sock") },
+			host,
+		);
+		bridge = first;
+		const firstClient = new ChildRpcClient({
+			socketPath: join(dir, "first.sock"),
+			childId: "cold-result-a",
+			token: TOKEN,
+		});
+		clients.push(firstClient);
+		await firstClient.connect();
+		await firstClient.prompt("cold-run-a", "first cold-resumed assignment");
+		first.publishNativeEvent({
+			type: "message_end",
+			message: { role: "assistant", content: "first cold-resumed result", stopReason: "stop" },
+		});
+		first.publishNativeEvent({ type: "agent_settled" });
+		const firstOutcome = first.state().lastOutcome;
+		if (!firstOutcome?.resultFile) throw new Error("First child did not persist its full result");
+		expect(readFileSync(firstOutcome.resultFile, "utf8")).toBe("first cold-resumed result");
+		await first.close();
+		bridge = undefined;
+
+		const second = await startChildBridge(
+			{ ...baseBootstrap, childId: "cold-result-b", socketPath: join(dir, "second.sock") },
+			host,
+		);
+		bridge = second;
+		const secondClient = new ChildRpcClient({
+			socketPath: join(dir, "second.sock"),
+			childId: "cold-result-b",
+			token: TOKEN,
+		});
+		clients.push(secondClient);
+		await secondClient.connect();
+		await secondClient.prompt("cold-run-a", "second cold-resumed assignment with a repeated runId");
+		second.publishNativeEvent({
+			type: "message_end",
+			message: { role: "assistant", content: "different second result", stopReason: "stop" },
+		});
+		second.publishNativeEvent({ type: "agent_settled" });
+		const secondOutcome = second.state().lastOutcome;
+		if (!secondOutcome) throw new Error("Second child did not settle its run");
+		expect(secondOutcome.resultFile).toBeUndefined();
+		expect(secondOutcome.result).toBe("different second result");
+		expect(readFileSync(firstOutcome.resultFile, "utf8")).toBe("first cold-resumed result");
+	});
+});
+
+describe("opt-in causal mailbox metadata", () => {
+	it.each([true, false])("publishes only IDs when opted in: %s", async (enabled) => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-message-trace-"));
+		tempDir = dir;
+		const bootstrap = {
+			childId: "metadata-child",
+			token: TOKEN,
+			socketPath: join(dir, "child.sock"),
+			sessionDir: join(dir, "sessions"),
+			cwd: dir,
+			configCwd: dir,
+			systemPrompt: "",
+			promptMode: "append" as const,
+			traceMetadata: enabled,
+		};
+		bridge = await startChildBridge(bootstrap, {
+			getSessionFile: () => join(dir, "sessions", "native.jsonl"),
+			getTranscript: () => [],
+			getFocus: () => ({ cwd: dir, thinking: "off", capabilities: { models: [], thinking: ["off"], commands: [] } }),
+			controlFocus: async () => {},
+			prompt: async () => {},
+			steer: async () => {},
+			abort: async () => {},
+			shutdown: async () => {},
+		});
+		const client = new ChildRpcClient({ socketPath: bootstrap.socketPath, childId: bootstrap.childId, token: TOKEN });
+		clients.push(client);
+		await client.connect();
+		const events: unknown[] = [];
+		client.subscribe((event) => {
+			if (event.event === "mailbox_trace") events.push(event.payload);
+		});
+		bridge.publishMailboxTrace?.("received", "message-id");
+		await client.state();
+		expect(events).toEqual(enabled ? [{ direction: "received", messageId: "message-id" }] : []);
 	});
 });
 
@@ -460,8 +653,254 @@ describe("mailbox assignment admission", () => {
 	});
 });
 
+describe("child allocation finality", () => {
+	it("includes retained and pending IDs, fences allocation, and survives a lost acknowledgement", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-run-index-"));
+		tempDir = dir;
+		const bootstrap = {
+			childId: "run-index-child",
+			token: TOKEN,
+			socketPath: join(dir, "child.sock"),
+			sessionDir: join(dir, "sessions"),
+			cwd: dir,
+			configCwd: dir,
+			systemPrompt: "",
+			promptMode: "append" as const,
+		};
+		const runtime = await startChildBridge(bootstrap, createBridgeHost(dir));
+		bridge = runtime;
+		const client = new ChildRpcClient({ socketPath: bootstrap.socketPath, childId: bootstrap.childId, token: TOKEN });
+		const intruder = new ChildRpcClient({
+			socketPath: bootstrap.socketPath,
+			childId: bootstrap.childId,
+			token: "wrong-owner-token-value",
+		});
+		clients.push(client, intruder);
+		await client.connect();
+		await expect(intruder.connect()).rejects.toMatchObject({ code: "unauthorized" });
+
+		await client.prompt("original-run", "original work");
+		runtime.publishNativeEvent({ type: "agent_settled" });
+		await client.prompt("retained-run", "retained work");
+		runtime.publishNativeEvent({ type: "agent_settled" });
+
+		const assignment = Promise.withResolvers<string>();
+		const unsubscribe = client.subscribe((event) => {
+			if (event.event === "mailbox_assignment" && typeof event.payload.runId === "string")
+				assignment.resolve(event.payload.runId);
+		});
+		const pendingMailbox = runtime.startMailboxRun("pending mailbox work");
+		void pendingMailbox.catch(() => undefined);
+		const pendingRunId = await assignment.promise;
+		unsubscribe();
+
+		// The raw caller intentionally drops the ACK after the child freezes its reply.
+		await sendRawChildRequest(bootstrap.socketPath, bootstrap.childId, TOKEN, "quiesce_run_index", {}, true);
+		const finality = await client.quiesceRunIndex();
+		expect(finality).toMatchObject({
+			version: 1,
+			childId: bootstrap.childId,
+			pid: process.pid,
+			state: "complete",
+			runIds: ["original-run", "retained-run", pendingRunId].sort(),
+		});
+		expect(finality.finalSeq).toBe(runtime.state().seq);
+		expect(Object.isFrozen(finality)).toBe(true);
+		expect(Object.isFrozen(finality.runIds)).toBe(true);
+		await expect(client.quiesceRunIndex()).resolves.toEqual(finality);
+		await expect(client.prompt("after-barrier", "must be refused")).rejects.toMatchObject({
+			code: "run_index_quiesced",
+		});
+		await expect(runtime.startMailboxRun("must be refused")).rejects.toMatchObject({ code: "run_index_quiesced" });
+		await expect(client.admitAssignment(pendingRunId)).rejects.toMatchObject({ code: "run_index_quiesced" });
+		expect(runtime.state()).toMatchObject({ execution: "idle", lastOutcome: { runId: "retained-run" } });
+	});
+
+	it("keeps active work alive while permanently fencing new allocation", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-run-index-active-"));
+		tempDir = dir;
+		const bootstrap = {
+			childId: "run-index-active-child",
+			token: TOKEN,
+			socketPath: join(dir, "child.sock"),
+			sessionDir: join(dir, "sessions"),
+			cwd: dir,
+			configCwd: dir,
+			systemPrompt: "",
+			promptMode: "append" as const,
+		};
+		const promptGate = createDeferred();
+		const promptStarted = createDeferred();
+		let shutdownCalls = 0;
+		const host = createBridgeHost(dir, async () => {
+			promptStarted.resolve();
+			await promptGate.promise;
+		});
+		host.shutdown = async () => {
+			shutdownCalls++;
+		};
+		bridge = await startChildBridge(bootstrap, host);
+		const client = new ChildRpcClient({ socketPath: bootstrap.socketPath, childId: bootstrap.childId, token: TOKEN });
+		clients.push(client);
+		await client.connect();
+		const activePrompt = client.prompt("active-run", "keep running");
+		await promptStarted.promise;
+
+		const finality = await client.quiesceRunIndex();
+		expect(finality.runIds).toEqual(["active-run"]);
+		expect(await client.state()).toMatchObject({ execution: "running", currentRunId: "active-run" });
+		expect(shutdownCalls).toBe(0);
+		await expect(client.prompt("late-run", "refused")).rejects.toMatchObject({ code: "run_index_quiesced" });
+
+		promptGate.resolve();
+		await activePrompt;
+		bridge.publishNativeEvent({ type: "agent_settled" });
+		expect(await client.state()).toMatchObject({ execution: "idle", lastOutcome: { runId: "active-run" } });
+		expect(shutdownCalls).toBe(0);
+	});
+
+	it("keeps overflow bounded and incomplete without limiting ordinary legacy work", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-run-index-overflow-"));
+		tempDir = dir;
+		const bootstrap = {
+			childId: "run-index-overflow-child",
+			token: TOKEN,
+			socketPath: join(dir, "child.sock"),
+			sessionDir: join(dir, "sessions"),
+			cwd: dir,
+			configCwd: dir,
+			systemPrompt: "",
+			promptMode: "append" as const,
+		};
+		const runtime = await startChildBridge(bootstrap, createBridgeHost(dir));
+		bridge = runtime;
+		const client = new ChildRpcClient({ socketPath: bootstrap.socketPath, childId: bootstrap.childId, token: TOKEN });
+		clients.push(client);
+		await client.connect();
+		for (let index = 0; index < 130; index++) {
+			const runId = `legacy-${String(index).padStart(3, "0")}`;
+			await client.prompt(runId, "ordinary work continues");
+			runtime.publishNativeEvent({ type: "agent_settled" });
+		}
+		const finality = await client.quiesceRunIndex();
+		expect(finality.state).toBe("incomplete");
+		if (finality.state !== "incomplete") throw new Error("Expected incomplete overflow finality");
+		expect(finality.reason).toBe("run_id_overflow");
+		expect(finality.runIds).toHaveLength(128);
+		expect(finality.runIds).toEqual([...finality.runIds].sort());
+		expect(finality.runIds).not.toContain("legacy-128");
+		expect(runtime.state().lastOutcome).toMatchObject({ runId: "legacy-129", status: "completed" });
+	});
+
+	it("latches invalid legacy IDs as incomplete while allowing later valid work", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-run-index-invalid-"));
+		tempDir = dir;
+		const bootstrap = {
+			childId: "run-index-invalid-child",
+			token: TOKEN,
+			socketPath: join(dir, "child.sock"),
+			sessionDir: join(dir, "sessions"),
+			cwd: dir,
+			configCwd: dir,
+			systemPrompt: "",
+			promptMode: "append" as const,
+		};
+		const runtime = await startChildBridge(bootstrap, createBridgeHost(dir));
+		bridge = runtime;
+		const client = new ChildRpcClient({ socketPath: bootstrap.socketPath, childId: bootstrap.childId, token: TOKEN });
+		clients.push(client);
+		await client.connect();
+		const invalidReply = await sendRawChildRequest(bootstrap.socketPath, bootstrap.childId, TOKEN, "prompt", {
+			runId: "x".repeat(122),
+			prompt: "legacy invalid ID",
+		});
+		expect(invalidReply).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+		await client.prompt("valid-after-invalid", "valid legacy work");
+		runtime.publishNativeEvent({ type: "agent_settled" });
+		const finality = await client.quiesceRunIndex();
+		expect(finality).toMatchObject({ state: "incomplete", reason: "invalid_run_id", runIds: ["valid-after-invalid"] });
+	});
+
+	it("bounds the new RPC deadline and clears timed-out pending requests", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "teams-run-index-timeout-"));
+		tempDir = dir;
+		const childId = "run-index-slow-child";
+		const socketPath = join(dir, "slow.sock");
+		const sockets = new Set<Socket>();
+		let receivedBarrier = false;
+		let barrierRequests = 0;
+		const server = createServer((socket) => {
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+			let buffer = Buffer.alloc(0);
+			socket.on("data", (chunk) => {
+				buffer = Buffer.concat([buffer, chunk]);
+				let newline = buffer.indexOf(10);
+				while (newline !== -1) {
+					const request = decodeChildFrame(buffer.subarray(0, newline));
+					buffer = buffer.subarray(newline + 1);
+					if (isRecord(request) && typeof request.id === "string" && request.method === "hello") {
+						socket.write(
+							encodeChildFrame({
+								id: request.id,
+								ok: true,
+								result: {
+									identity: { protocolVersion: CHILD_PROTOCOL_VERSION, childId },
+									state: {
+										childId,
+										pid: process.pid,
+										execution: "idle",
+										transcript: { items: [], cursor: 0, offset: 0, truncated: false },
+										seq: 0,
+									},
+								},
+							}),
+						);
+					} else if (isRecord(request) && request.method === "quiesce_run_index") {
+						receivedBarrier = true;
+						barrierRequests++;
+						if (barrierRequests === 2) socket.destroy();
+						else if (barrierRequests === 3 && typeof request.id === "string") {
+							socket.write(
+								encodeChildFrame({
+									id: request.id,
+									ok: false,
+									error: { code: "unknown_method", message: "Unknown child RPC method" },
+								}),
+							);
+						}
+					}
+					newline = buffer.indexOf(10);
+				}
+			});
+		});
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(socketPath, resolve);
+		});
+		const client = new ChildRpcClient({ socketPath, childId, token: TOKEN });
+		clients.push(client);
+		try {
+			await client.connect();
+			await expect(client.quiesceRunIndex(25)).rejects.toMatchObject({ code: "request_timeout" });
+			expect(receivedBarrier).toBe(true);
+			expect((client as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+			await expect(client.quiesceRunIndex(0)).rejects.toMatchObject({ code: "invalid_timeout" });
+			await expect(client.quiesceRunIndex(1_001)).rejects.toMatchObject({ code: "invalid_timeout" });
+			await expect(client.quiesceRunIndex(100)).rejects.toMatchObject({ code: "run_index_unavailable" });
+			await client.connect();
+			await expect(client.quiesceRunIndex(100)).rejects.toMatchObject({ code: "unsupported_method" });
+			expect((client as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+		} finally {
+			client.disconnect();
+			for (const socket of sockets) socket.destroy();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+});
+
 describe("control-loss self-termination (ADR 0007 §1)", () => {
-	it("aborts, preserves an annotated partial result and stops after the control socket stays lost", async () => {
+	it("preserves before bounded abort/shutdown even when both host hooks wedge", async () => {
 		vi.useFakeTimers();
 		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
 		try {
@@ -493,9 +932,11 @@ describe("control-loss self-termination (ADR 0007 §1)", () => {
 				steer: async () => {},
 				abort: async () => {
 					calls.abort += 1;
+					await new Promise<void>(() => {});
 				},
 				shutdown: async () => {
 					calls.shutdown += 1;
+					await new Promise<void>(() => {});
 				},
 			};
 			bridge = await startChildBridge(bootstrap, host);
@@ -516,17 +957,124 @@ describe("control-loss self-termination (ADR 0007 §1)", () => {
 			client.disconnect();
 			// Reconnect grace expires without a new authenticated connection.
 			await vi.advanceTimersByTimeAsync(5_100);
-			// Settle window expires and the shutdown path completes (the exit
-			// failsafe is disarmed by the process.exit spy).
+			// The bounded abort and shutdown also expire; the still-armed exit
+			// failsafe is intercepted after preservation.
 			await vi.runAllTimersAsync();
 
 			expect(calls.abort).toBe(1);
 			expect(calls.shutdown).toBe(1);
-			const artifact = readFileSync(join(dir, "sessions", "result.md"), "utf8");
+			expect(exitSpy).toHaveBeenCalledWith(0);
+			const resultFile = bridge?.state().lastOutcome?.resultFile;
+			if (!resultFile) throw new Error("Control-loss stop omitted its result artifact");
+			const artifact = readFileSync(resultFile, "utf8");
 			expect(artifact.startsWith("stopped: parent control lost")).toBe(true);
 			expect(artifact).toContain("partial findings");
 		} finally {
 			exitSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("starts the owner deadline after listen and ignores unauthenticated sockets", async () => {
+		vi.useFakeTimers();
+		try {
+			const dir = mkdtempSync(join(tmpdir(), "teams-owner-deadline-"));
+			tempDir = dir;
+			const sessionFile = join(dir, "sessions", "child.jsonl");
+			const bootstrap = {
+				childId: "child-owner-deadline",
+				token: TOKEN,
+				socketPath: join(dir, "child.sock"),
+				sessionDir: join(dir, "sessions"),
+				sessionFile,
+				cwd: dir,
+				configCwd: dir,
+				systemPrompt: "child prompt",
+				promptMode: "append" as const,
+			};
+			const shutdownCalled = Promise.withResolvers<void>();
+			let shutdownCalls = 0;
+			const host: ChildBridgeHost = {
+				getSessionFile: () => sessionFile,
+				getTranscript: () => [],
+				getFocus: () => ({
+					cwd: dir,
+					thinking: "off" as const,
+					capabilities: { models: [], thinking: ["off"] as const, commands: [] },
+				}),
+				controlFocus: async () => {},
+				prompt: async () => {},
+				steer: async () => {},
+				abort: async () => {},
+				shutdown: async () => {
+					shutdownCalls++;
+					shutdownCalled.resolve();
+				},
+			};
+			bridge = await startChildBridge(bootstrap, host);
+			const intruder = new ChildRpcClient({
+				socketPath: bootstrap.socketPath,
+				childId: bootstrap.childId,
+				token: "wrong-owner-secret-token",
+			});
+			const viewer = new ChildRpcClient({
+				socketPath: bootstrap.socketPath,
+				childId: bootstrap.childId,
+				token: deriveViewerToken(bootstrap.childId, TOKEN),
+			});
+			clients.push(intruder, viewer);
+			await expect(intruder.connect()).rejects.toMatchObject({ code: "unauthorized" });
+			await expect(viewer.connect()).rejects.toMatchObject({ code: "unauthorized" });
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(shutdownCalls).toBe(0);
+			await vi.advanceTimersByTimeAsync(2);
+			await shutdownCalled.promise;
+			expect(shutdownCalls).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("intentional close cancels an unclaimed owner deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			const dir = mkdtempSync(join(tmpdir(), "teams-intentional-close-"));
+			tempDir = dir;
+			const sessionFile = join(dir, "sessions", "child.jsonl");
+			const bootstrap = {
+				childId: "child-intentional-close",
+				token: TOKEN,
+				socketPath: join(dir, "child.sock"),
+				sessionDir: join(dir, "sessions"),
+				sessionFile,
+				cwd: dir,
+				configCwd: dir,
+				systemPrompt: "child prompt",
+				promptMode: "append" as const,
+			};
+			let shutdownCalls = 0;
+			const host: ChildBridgeHost = {
+				getSessionFile: () => sessionFile,
+				getTranscript: () => [],
+				getFocus: () => ({
+					cwd: dir,
+					thinking: "off" as const,
+					capabilities: { models: [], thinking: ["off"] as const, commands: [] },
+				}),
+				controlFocus: async () => {},
+				prompt: async () => {},
+				steer: async () => {},
+				abort: async () => {},
+				shutdown: async () => {
+					shutdownCalls++;
+				},
+			};
+			bridge = await startChildBridge(bootstrap, host);
+			await bridge.close();
+			bridge = undefined;
+			await vi.advanceTimersByTimeAsync(30_001);
+			expect(shutdownCalls).toBe(0);
+		} finally {
 			vi.useRealTimers();
 		}
 	});
@@ -549,6 +1097,9 @@ describe("control-loss self-termination (ADR 0007 §1)", () => {
 				promptMode: "append" as const,
 			};
 			const host: ChildBridgeHost = {
+				prompt: async () => {
+					throw new Error("Reconnect fixture must not prompt");
+				},
 				getSessionFile: () => sessionFile,
 				getTranscript: () => [],
 				getFocus: () => ({

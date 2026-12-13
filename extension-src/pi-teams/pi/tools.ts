@@ -236,7 +236,7 @@ function createTeammateLifecycleTool(manager: AgentManager, name: "teammate_rele
 		name,
 		label: shutdown ? "Shutdown Teammate" : "Release Teammate",
 		description: shutdown
-			? "Cancel queued or running work, verify child cleanup, reconcile task attempts, archive mailbox, and remove membership without deleting history or worktrees. Lead-only tool."
+			? "Cancel work, verify child cleanup, reconcile task attempts, hand off required output, and remove membership. Eligible private references may be retired, ending cold resume; output remains retrievable by run ID. Protected data and worktrees are not automatically deleted. Lead-only tool."
 			: "Release a settled teammate's retained context. Does not alter task-board claims. Lead-only tool.",
 		parameters: Type.Object({ name: Type.String({ description: "Exact teammate name (without @)." }) }),
 		renderCall: (args) => new Text(`▸ ${name} @${String(args.name)}`, 0, 0),

@@ -16,7 +16,7 @@ Use when a worker is blocked, drifting, failing, missing evidence, or returning 
 | Missing verification receipt | Request the named check/artifact once; after another miss, retain a gap rather than infer a pass. |
 | Stale/late result | Compare against the current artifact identity. Preserve unique findings, but do not apply an obsolete patch or reuse a stale verdict blindly. |
 
-Default to at most two recovery attempts per blocked unit after its initial attempt. A review fix round counts when it retries that blocked unit; normal successful dependency waves do not. If the unit still fails, stop the loop, reduce/replan scope, and report unresolved evidence. Replanning is not a way to hide or repeatedly reset the same failure budget. Ask the user for a genuine product/permission decision or a blocker that cannot safely be resolved, not routine retry mechanics.
+Default to at most two recovery attempts per blocked unit after its initial attempt. A review fix round counts when it retries that blocked unit; normal successful dependency waves do not. If the unit still fails, stop the loop, reduce/replan scope, and report unresolved evidence. Replanning is not a way to hide or repeatedly reset the same failure budget. For tracked Tasks, use `continuationOf` for corrective/recovery follow-ups and inspect the shared budget with `tasks_get`; a different task title or helper name is not a fresh allowance. The runtime guard covers explicitly linked work on one board, not direct Agent calls or semantic equivalence detection. Ask the user for a genuine product/permission decision or a blocker that cannot safely be resolved, not routine retry mechanics.
 
 ## Replace safely and preserve useful state
 

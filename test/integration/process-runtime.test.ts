@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { access, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,8 +10,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../../extension-src/pi-teams/app/agent-manager.js";
 import { AgentRegistry } from "../../extension-src/pi-teams/app/agent-registry.js";
 import { createAgentFocusPort } from "../../extension-src/pi-teams/app/focus-service.js";
+import { createPiSubagentsApp } from "../../extension-src/pi-teams/app/index.js";
+import { MailboxService } from "../../extension-src/pi-teams/app/mailbox-service.js";
 import type { SerializableBackendHandle, SubagentRunStore } from "../../extension-src/pi-teams/app/run-registry.js";
+import { SessionCausalTrace } from "../../extension-src/pi-teams/app/session-causal-trace.js";
+import { SessionResourceBudget } from "../../extension-src/pi-teams/app/session-resource-budget.js";
 import { TaskBoardService } from "../../extension-src/pi-teams/app/task-board-service.js";
+import { TaskExecutionService } from "../../extension-src/pi-teams/app/task-execution-service.js";
 import { TeamService } from "../../extension-src/pi-teams/app/team-service.js";
 import { buildAgentListView } from "../../extension-src/pi-teams/app/ui-snapshot.js";
 import { type AgentRun, isTerminalStatus } from "../../extension-src/pi-teams/domain/agent-run.js";
@@ -25,12 +31,21 @@ import {
 	ProcessLaunchCleanupPendingError,
 	type ProcessLauncher,
 } from "../../extension-src/pi-teams/domain/process-launcher.js";
+import type { ProcessResourceLifecycleContext } from "../../extension-src/pi-teams/domain/runtime-resource.js";
+import { deriveTeamId } from "../../extension-src/pi-teams/domain/team.js";
 import { deriveViewerToken } from "../../extension-src/pi-teams/pi/child-rpc-auth.js";
 import { ChildRpcClient } from "../../extension-src/pi-teams/pi/child-rpc-client.js";
+import { ProjectCleanupHostAdapter } from "../../extension-src/pi-teams/pi/cleanup-host.js";
+import { createCleanupOwnership } from "../../extension-src/pi-teams/pi/cleanup-ownership.js";
 import { ProcessAgentExecutionBackend } from "../../extension-src/pi-teams/pi/process-backend.js";
 import { createProcessLaunchers } from "../../extension-src/pi-teams/pi/process-launchers.js";
-import { createSubagentRunStore } from "../../extension-src/pi-teams/pi/registry-host.js";
+import { createProjectSessionController } from "../../extension-src/pi-teams/pi/project-session-controller.js";
+import { createSubagentRunStore, teamsArtifactDir } from "../../extension-src/pi-teams/pi/registry-host.js";
+import { createNativeResourceBudgetHost } from "../../extension-src/pi-teams/pi/resource-budget-host.js";
+import { createTaskArtifactHost } from "../../extension-src/pi-teams/pi/task-artifact-host.js";
 import { createPiTeamStore } from "../../extension-src/pi-teams/pi/teams-host.js";
+import { createCausalTraceFileSink } from "../../extension-src/pi-teams/pi/trace-host.js";
+import { createWorkflowArtifactHost } from "../../extension-src/pi-teams/pi/workflow-artifact-host.js";
 
 const tempRoots: string[] = [];
 const servers: Server[] = [];
@@ -547,6 +562,237 @@ function observedHeadlessLauncher(): {
 }
 
 describe("real process runtime", () => {
+	it.skipIf(process.platform === "win32")(
+		"persists post-observed lead usage through the actual native extension",
+		async () => {
+			const provider = await localProvider();
+			await mkdir(join(provider.cwd, ".pi"), { recursive: true });
+			await writeFile(
+				join(provider.cwd, ".pi", "teams.json"),
+				JSON.stringify({ limits: { maxTokens: 100_000, maxCost: 10, maxRuns: 2 }, tracing: { enabled: true } }),
+			);
+			const scope = await createCleanupOwnership().getSelfIdentity();
+			if (!scope) throw new Error("Native trace recovery requires current scoped identity");
+			const coordinationRoot = join(provider.cwd, ".pi", "teams");
+			await mkdir(coordinationRoot, { recursive: true, mode: 0o700 });
+			await writeFile(
+				join(coordinationRoot, ".causal-trace-native.lock"),
+				JSON.stringify({
+					version: 1,
+					token: "55555555-5555-4555-8555-555555555555",
+					identity: { ...scope, pid: 2147483647, birthId: "nonexistent-prior-trace-writer" },
+				}),
+				{ mode: 0o600 },
+			);
+			const child = spawn(
+				process.execPath,
+				[
+					join(process.cwd(), "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
+					"-ne",
+					"-e",
+					join(process.cwd(), "dist/extensions/pi-teams.js"),
+					"--mode",
+					"json",
+					"--model",
+					"local-test/local-model",
+					"-p",
+					"Return process-child-ok.",
+				],
+				{ cwd: provider.cwd, env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] },
+			);
+			let output = "";
+			child.stdout?.on("data", (data) => {
+				output = (output + String(data)).slice(-128_000);
+			});
+			child.stderr?.on("data", (data) => {
+				output = (output + String(data)).slice(-128_000);
+			});
+			const watchdog = setTimeout(() => child.kill("SIGKILL"), 20_000);
+			try {
+				const code = await new Promise<number | null>((resolve, reject) => {
+					child.once("error", reject);
+					child.once("close", resolve);
+				});
+				expect(code, output).toBe(0);
+				expect(provider.requests).toHaveLength(1);
+				const root = join(provider.cwd, ".pi", "teams");
+				const name = (await readdir(root)).find((entry) => /^resource-budget-[a-f0-9]{64}\.json$/.test(entry));
+				if (!name) throw new Error(`No native budget checkpoint: ${output}`);
+				const value = JSON.parse(await readFile(join(root, name), "utf8"));
+				expect(value.checkpoint.snapshot.totals.tokens).toBeGreaterThan(0);
+				expect(value.checkpoint.snapshot.totals.cost).toBe(0);
+				expect(value.checkpoint.producers).toMatchObject([{ kind: "lead", closed: true }]);
+				const traceDir = join(root, "traces", "v1");
+				const traceName = (await readdir(traceDir)).find((entry) => /^[a-f0-9]{64}\.jsonl$/.test(entry));
+				if (!traceName) throw new Error("Native trace was not persisted");
+				const trace = await readFile(join(traceDir, traceName), "utf8");
+				expect(
+					trace
+						.split("\n")
+						.filter(Boolean)
+						.map((line) => JSON.parse(line).event),
+				).toEqual(["session.opened", "session.closed"]);
+				expect(trace).not.toContain("Return process-child-ok");
+				const ownerName = traceName.replace(/\.jsonl$/, ".owner.json");
+				const ownerBytes = await readFile(join(traceDir, ownerName), "utf8");
+				const owner = JSON.parse(ownerBytes);
+				expect(Buffer.byteLength(ownerBytes)).toBe(4096);
+				expect(owner.sourceId).toMatch(/^native:[a-f0-9]{64}$/);
+				expect(owner.identity.hostId).toMatch(/^[a-f0-9]{64}$/);
+				expect(owner.trace.bytes).toBe(Buffer.byteLength(trace));
+				expect(ownerBytes).not.toContain(provider.cwd);
+				expect((await readdir(traceDir)).some((entry) => entry.includes(".active."))).toBe(false);
+				expect((await readdir(root)).includes(".causal-trace-native.lock")).toBe(false);
+			} finally {
+				clearTimeout(watchdog);
+				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			}
+		},
+		30_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"hands actual native output through scoped controller observation and workflow lookup",
+		async () => {
+			const provider = await localProvider();
+			const { launcher, exited } = observedHeadlessLauncher();
+			const backend = new ProcessAgentExecutionBackend({ launchers: [launcher], connectTimeoutMs: 15_000 });
+			const controller = createProjectSessionController({ configCwd: provider.cwd, runStore: () => store });
+			const store = createSubagentRunStore(provider.cwd, {
+				getHostId: () => controller.hostId,
+				assertWritable: (writerId) => controller.assertWritable(writerId),
+			});
+			const app = createPiSubagentsApp({
+				sources: [],
+				loader: async () => [],
+				settings: sanitizeSettings({ backgroundByDefault: true, worktreeIsolation: false }),
+				backends: [backend],
+				cwd: provider.cwd,
+				configCwd: provider.cwd,
+				getSessionId: () => "native-observations-http",
+				sessionController: controller,
+				createResourceBudget: (sessionId, guard, onStop) => {
+					if (!guard) throw new Error("Missing budget authority");
+					return new SessionResourceBudget({
+						limits: { maxRuns: 1, maxWallSeconds: 0, maxTokens: 100_000, maxCost: 10 },
+						store: createNativeResourceBudgetHost({
+							configCwd: provider.cwd,
+							sessionId,
+							teamId: deriveTeamId(sessionId),
+							assertWritable: guard,
+							getHostId: () => controller.hostId,
+						}),
+						assertWritable: guard,
+						onStop,
+						getLeadUsage: async () => ({
+							scope: "session",
+							sourceId: `native:${"a".repeat(64)}`,
+							tokensComplete: true,
+							inputTokens: 0,
+							outputTokens: 0,
+							cacheReadTokens: 0,
+							cacheWriteTokens: 0,
+							cost: 0,
+						}),
+					});
+				},
+				runStore: store,
+				createTeamStore: (sessionId, assertWritable) =>
+					createPiTeamStore(provider.cwd, sessionId, { ...(assertWritable ? { assertWritable } : {}) }),
+				createWorkflowArtifacts: (assertWritable) =>
+					createWorkflowArtifactHost({
+						root: join(provider.cwd, ".pi", "teams"),
+						...(assertWritable ? { assertWritable } : {}),
+					}),
+			});
+			let taskExecution: TaskExecutionService | undefined;
+			let taskBoard: TaskBoardService | undefined;
+			try {
+				await app.sessionStart();
+				const approvals: string[] = [];
+				const budget = app.resourceBudget;
+				if (!budget) throw new Error("Missing native aggregate envelope");
+				const policy = budget.workerPromptPolicy;
+				backend.setWorkerPromptPolicy({
+					...policy,
+					async admit(input) {
+						expect(provider.requests).toHaveLength(0);
+						expect(input.usage).toMatchObject({
+							sourceId: expect.stringMatching(/^native:[a-f0-9]{64}$/),
+							tokensComplete: true,
+							cacheWarmingDisabled: true,
+							cost: 0,
+						});
+						await policy.admit(input);
+						approvals.push(input.runId);
+					},
+				});
+				const team = app.teams;
+				const guard = app.sessionWriteGuard();
+				if (!team?.current || !guard) throw new Error("Missing native task/reference scope");
+				taskBoard = new TaskBoardService({ teamDir: team.teamDir, self: "lead", assertWritable: guard });
+				taskExecution = new TaskExecutionService({
+					board: taskBoard,
+					manager: app.manager,
+					artifactHandoff: createTaskArtifactHost({
+						root: join(provider.cwd, ".pi", "teams"),
+						teamId: team.current.teamId,
+						assertWritable: guard,
+					}),
+				});
+				const run = await app.manager.spawn({
+					type: "general-purpose",
+					name: "native-worker",
+					model: "local-test/local-model",
+					prompt: "Return process-child-ok.",
+					run_in_background: true,
+				});
+				await app.manager.whenSettled(run.id);
+				expect(approvals).toEqual([run.id]);
+				await vi.waitFor(() => expect(budget.status().tokens).toBeGreaterThan(0));
+				expect(budget.status().cost).toBe(0);
+				await expect(
+					app.manager.spawn({
+						type: "general-purpose",
+						name: "second-budget-worker",
+						prompt: "must not spend",
+						model: "local-test/local-model",
+						run_in_background: true,
+					}),
+				).rejects.toThrow(/max_runs/);
+				expect(provider.requests).toHaveLength(1);
+				const resultFile = app.manager.get(run.id)?.resultFile;
+				if (!resultFile) throw new Error("Native child did not publish its complete result artifact");
+				expect(await readFile(resultFile, "utf8")).toBe("process-child-ok");
+				await app.manager.shutdownTeammate("native-worker");
+				expect(store.isRetiredRun?.(run.id)).toBe(true);
+				expect(app.manager.get(run.id)?.sessionFile).toBeUndefined();
+				expect(store.readHistory().some((entry) => entry.id === run.id)).toBe(false);
+				await app.sessionShutdown();
+				await exited;
+				const catalog = await new ProjectCleanupHostAdapter({
+					configCwd: provider.cwd,
+					getLockIdentity: () => undefined,
+				}).readCatalog();
+				expect(catalog.units[0]).toMatchObject({
+					phase: "disposed_retained",
+					runIds: [run.id],
+					disposalReceipt: { kind: "verified-process-disposal", runId: run.id },
+				});
+				expect(catalog.sessions[0]?.state).toBe("ended");
+				await rm(dirname(resultFile), { recursive: true });
+				expect(await app.manager.getResult(run.id)).toContain("process-child-ok");
+				expect(provider.requests).toHaveLength(1);
+			} finally {
+				provider.releaseFirst();
+				await app.sessionShutdown();
+				taskExecution?.dispose();
+				taskBoard?.dispose();
+			}
+		},
+		60_000,
+	);
+
 	it("closes idle panes and reopens the same native worker for its next assignment", async () => {
 		const provider = await localProvider({ holdRequests: [0, 1, 2] });
 		const panes = new Map<string, LauncherHandle>();
@@ -1142,7 +1388,15 @@ describe("real process runtime", () => {
 			// Detaching drops the control connection: the child must abort its
 			// held run, persist the annotated partial artifact and exit itself.
 			await exited;
-			const artifact = readFileSync(join(serialized.runDir, "result.md"), "utf8");
+			const artifact = readFileSync(
+				join(
+					serialized.runDir,
+					"runs",
+					createHash("sha256").update("control-loss-selfstop").digest("hex"),
+					"result.md",
+				),
+				"utf8",
+			);
 			expect(artifact.startsWith("stopped: parent control lost")).toBe(true);
 			await backend.dispose(handle);
 			expect(backend.serializeHandle(handle)).toBeUndefined();
@@ -1240,6 +1494,13 @@ describe("real process runtime", () => {
 			await backend.dispose(first);
 			activeHandle = undefined;
 			expect(backend.serializeHandle(first)).toBeUndefined();
+			const retained = backend as unknown as {
+				children: Map<string, unknown>;
+				runs: Map<string, { child?: unknown; history?: { focusState?: Record<string, unknown> } }>;
+			};
+			expect(retained.children.size).toBe(0);
+			expect(retained.runs.get(first.handle)?.child).toBeUndefined();
+			expect(retained.runs.get(first.handle)?.history?.focusState).not.toHaveProperty("transcript");
 			expect(await backend.readTranscript(first)).toEqual(firstTranscript);
 
 			const resumed = await backend.resume({
@@ -1276,6 +1537,142 @@ describe("real process runtime", () => {
 			if (activeHandle) await backend.dispose(activeHandle);
 		}
 	}, 60_000);
+
+	it("keeps full-result artifacts distinct across cold-resumed child processes", async () => {
+		const provider = await scriptedProvider([
+			{ kind: "complete", content: "seed session result" },
+			{ kind: "complete", content: "cold-resumed result A" },
+			{ kind: "complete", content: "different cold-resumed result B" },
+		]);
+		const resources: ProcessResourceLifecycleContext[] = [];
+		const backend = new ProcessAgentExecutionBackend({
+			launcherHint: "headless",
+			connectTimeoutMs: 15_000,
+			resourceLifecycle: {
+				prepare: async (context) => {
+					expect(existsSync(context.runDir)).toBe(false);
+					resources.push(context);
+				},
+				activate: async (context) => {
+					expect(existsSync(join(context.runDir, "bootstrap.json"))).toBe(true);
+					expect(existsSync(context.sessionDir)).toBe(true);
+				},
+			},
+		});
+		let activeHandle: AgentBackendHandle | undefined;
+		try {
+			activeHandle = await backend.launch(launchInput("artifact-seed", provider.cwd));
+			const seed = await waitForTerminal(backend, activeHandle);
+			if (!seed.sessionFile) throw new Error("Seed run omitted its persisted session path");
+			await backend.dispose(activeHandle);
+			activeHandle = undefined;
+
+			activeHandle = await backend.resume({
+				runId: "cold-artifact-a",
+				sessionFile: seed.sessionFile,
+				prompt: "Produce result A.",
+				cwd: provider.cwd,
+				background: true,
+			});
+			const resultA = await waitForTerminal(backend, activeHandle);
+			if (!resultA.resultFile) throw new Error("First cold-resumed run omitted its result artifact");
+			expect(readFileSync(resultA.resultFile, "utf8")).toBe("cold-resumed result A");
+			await backend.dispose(activeHandle);
+			activeHandle = undefined;
+
+			activeHandle = await backend.resume({
+				runId: "cold-artifact-b",
+				sessionFile: seed.sessionFile,
+				prompt: "Produce a different result B.",
+				cwd: provider.cwd,
+				background: true,
+			});
+			const resultB = await waitForTerminal(backend, activeHandle);
+			if (!resultB.resultFile) throw new Error("Second cold-resumed run omitted its result artifact");
+			expect(resultB.resultFile).not.toBe(resultA.resultFile);
+			expect(readFileSync(resultA.resultFile, "utf8")).toBe("cold-resumed result A");
+			expect(readFileSync(resultB.resultFile, "utf8")).toBe("different cold-resumed result B");
+			expect(resultA.sessionFile).toBe(seed.sessionFile);
+			expect(resultB.sessionFile).toBe(seed.sessionFile);
+			expect(resources).toHaveLength(3);
+			expect(resources[0]?.sessionDir).toBe(resources[0]?.runDir);
+			expect(resources[1]?.sessionDir).toBe(resources[0]?.sessionDir);
+			expect(resources[2]?.sessionDir).toBe(resources[0]?.sessionDir);
+			expect(new Set(resources.map((context) => context.runDir)).size).toBe(3);
+		} finally {
+			if (activeHandle) await backend.dispose(activeHandle);
+		}
+	}, 60_000);
+
+	it("forwards actual mailbox consumption IDs from a native child to the captured parent trace", async () => {
+		const provider = await localProvider();
+		const backend = new ProcessAgentExecutionBackend({ launcherHint: "headless", connectTimeoutMs: 15_000 });
+		const team = new TeamService({
+			sessionId: "native-message-trace",
+			store: createPiTeamStore(provider.cwd, "native-message-trace"),
+		});
+		const roster = team.sessionStart();
+		team.recordAssignment({ name: "worker", type: "runtime-test", runId: "trace-initial" });
+		const member = team.current?.members.find((entry) => entry.name === "worker");
+		if (!member?.membershipId) throw new Error("Missing current member");
+		const teamsRoot = await (await import("node:fs/promises")).realpath(teamsArtifactDir(provider.cwd));
+		const trace = new SessionCausalTrace({
+			sessionId: "native-message-trace",
+			sink: createCausalTraceFileSink({ teamsRoot, sessionId: "native-message-trace" }),
+		});
+		const seen: import("../../extension-src/pi-teams/domain/causal-trace.js").CausalTraceEventInput[] = [];
+		backend.setCausalTrace((event) => {
+			seen.push(event);
+			trace.metadata(event);
+		});
+		const lead = new MailboxService({
+			teamDir: team.teamDir,
+			teamKey: roster.teamKey,
+			self: "lead",
+			causalTrace: trace,
+		});
+		let handle: AgentBackendHandle | undefined;
+		let unsubscribe: (() => void) | undefined;
+		try {
+			handle = await backend.launch({
+				...launchInput("trace-initial", provider.cwd),
+				team: {
+					teamDir: team.teamDir,
+					teamKey: roster.teamKey,
+					teammateName: member.name,
+					membershipId: member.membershipId,
+				},
+			});
+			expect((await waitForTerminal(backend, handle)).state).toBe("completed");
+			const assigned = Promise.withResolvers<AgentBackendHandle>();
+			unsubscribe = backend.subscribeAssignments(handle, ({ runId }) => {
+				const next = { kind: "process" as const, handle: runId };
+				void backend.admitAssignment(next).then(() => assigned.resolve(next), assigned.reject);
+			});
+			const sent = lead.send(member.name, "SECRET_MAILBOX_BODY");
+			expect(sent.delivered).toBe(true);
+			const next = await assigned.promise;
+			expect((await waitForTerminal(backend, next)).state).toBe("completed");
+			if (!sent.delivered) throw new Error("Message was not delivered");
+			await vi.waitFor(
+				() =>
+					expect(seen).toContainEqual({
+						event: "message.received",
+						messageId: sent.id,
+						workerName: member.name,
+						membershipId: member.membershipId,
+					}),
+				{ timeout: 10_000 },
+			);
+			expect(JSON.stringify(seen)).not.toContain("SECRET_MAILBOX_BODY");
+			expect(provider.requests).toHaveLength(2);
+		} finally {
+			unsubscribe?.();
+			if (handle) await backend.dispose(handle);
+			await trace.dispose();
+		}
+	}, 60_000);
+
 	it("cold-resumes a named child against its current team's board without mutating the previous team", async () => {
 		const provider = await localProvider({ createTeamTask: true });
 		const backend = new ProcessAgentExecutionBackend({ launcherHint: "headless", connectTimeoutMs: 15_000 });

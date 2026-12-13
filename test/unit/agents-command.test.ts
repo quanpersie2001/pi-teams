@@ -68,20 +68,16 @@ function stubManager(released = true): AgentManager & { calls: ReleaseCall[]; te
 /** Capture the registered command handler from a fake ExtensionAPI. */
 function captureCommand(): {
 	pi: Pick<ExtensionAPI, "registerCommand">;
-	registeredName: () => string | undefined;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 } {
-	let registeredName: string | undefined;
 	let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 	const pi = {
 		registerCommand: (name: string, options: { handler: typeof handler }) => {
-			registeredName = name;
-			handler = options.handler;
+			if (name === "agents") handler = options.handler;
 		},
 	} as unknown as Pick<ExtensionAPI, "registerCommand">;
 	return {
 		pi,
-		registeredName: () => registeredName,
 		handler: (args: string, ctx: ExtensionCommandContext) => {
 			if (!handler) throw new Error("command was not registered");
 			return handler(args, ctx);
@@ -95,9 +91,8 @@ function setup(released = true): {
 	hubCalls: () => number;
 	panelCalls: Array<boolean | "toggle">;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-	registeredName: () => string | undefined;
 } {
-	const { pi, handler, registeredName } = captureCommand();
+	const { pi, handler } = captureCommand();
 	const manager = stubManager(released);
 	let hubCalls = 0;
 	const panelCalls: Array<boolean | "toggle"> = [];
@@ -110,15 +105,10 @@ function setup(released = true): {
 		openHub,
 		setInlineAgentsVisible: (visible) => panelCalls.push(visible),
 	});
-	return { manager, openHub, hubCalls: () => hubCalls, panelCalls, handler, registeredName };
+	return { manager, openHub, hubCalls: () => hubCalls, panelCalls, handler };
 }
 
 describe("/agents command", () => {
-	it("registers under its own name", () => {
-		const { registeredName } = setup();
-		expect(registeredName()).toBe("agents");
-	});
-
 	it("delegates panel show, hide, and toggle as their intended values", async () => {
 		const { handler, panelCalls, hubCalls } = setup();
 		const { ctx, notifications } = commandContext();
@@ -136,18 +126,10 @@ describe("/agents command", () => {
 		expect(notifications).toHaveLength(4);
 	});
 
-	it("opens the hub without notifying when called without arguments", async () => {
+	it.each(["", "   "])("opens the hub silently for empty arguments %j", async (args) => {
 		const { handler, hubCalls } = setup();
 		const { ctx, notifications } = commandContext();
-		await handler("", ctx);
-		expect(hubCalls()).toBe(1);
-		expect(notifications).toHaveLength(0);
-	});
-
-	it("opens the hub for whitespace-only arguments too", async () => {
-		const { handler, hubCalls } = setup();
-		const { ctx, notifications } = commandContext();
-		await handler("   ", ctx);
+		await handler(args, ctx);
 		expect(hubCalls()).toBe(1);
 		expect(notifications).toHaveLength(0);
 	});

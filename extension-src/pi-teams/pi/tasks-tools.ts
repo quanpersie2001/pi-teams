@@ -171,11 +171,18 @@ export function createTasksTools(
 		defineTool({
 			name: "tasks_create",
 			label: "Create Task",
-			description: "Create a task with requirements, context and prerequisites.",
+			description:
+				"Create a task with requirements, context and prerequisites. Link corrective follow-ups with continuationOf to share the original work-unit budget.",
 			parameters: Type.Object({
 				title: Type.String(),
 				description: Type.Optional(Type.String()),
 				dependencies: Type.Optional(Type.Array(Type.String())),
+				continuationOf: Type.Optional(
+					Type.String({
+						description:
+							"Original or linked task ID/code for this corrective/recovery continuation; does not mean a dependency.",
+					}),
+				),
 				acceptanceCriteria: Type.Optional(Type.Array(Type.String())),
 				scope: Type.Optional(scopeSchema),
 				constraints: Type.Optional(Type.Array(Type.String())),
@@ -199,6 +206,7 @@ export function createTasksTools(
 						title: args.title,
 						...(args.description !== undefined ? { description: args.description } : {}),
 						...(args.dependencies !== undefined ? { dependencies: args.dependencies } : {}),
+						...(args.continuationOf !== undefined ? { continuationOf: args.continuationOf } : {}),
 						spec: spec(args),
 						context: context(args),
 						...(args.assignee !== undefined ? { assignee: args.assignee } : {}),
@@ -252,9 +260,11 @@ export function createTasksTools(
 				return rowCard(row, colors(), theme);
 			},
 			execute: async (_id, args) => {
-				const task = board().get(args.id);
+				const currentBoard = board();
+				const task = currentBoard.get(args.id);
 				if (!task) throw new Error(`Unknown task: ${args.id}`);
-				return text(task);
+				const { approvalFingerprint: _fingerprint, ...workUnit } = currentBoard.workUnitStatus(task.id);
+				return text({ ...task, workUnit });
 			},
 		}),
 		defineTool({

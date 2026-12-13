@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { readTranscriptItems } from "../../extension-src/pi-teams/pi/session-jsonl.js";
+import { readTranscriptFileItems, readTranscriptItems } from "../../extension-src/pi-teams/pi/session-jsonl.js";
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -48,6 +48,16 @@ describe("settled process JSONL transcript reader", () => {
 			"toolResult",
 			"assistant",
 		]);
+	});
+
+	it("reads an exact recorded file and byte boundary, not a display-name or sibling match", async () => {
+		const prefix = `${JSON.stringify({ type: "session_info", name: "display title" })}\n${row("assistant", "first ☃")}\n`;
+		const dir = await makeSession(`${prefix}${row("assistant", "later continuation")}\n`);
+		await writeFile(join(dir, "000-sibling.jsonl"), row("assistant", "unrelated"));
+		expect(
+			readTranscriptFileItems(join(dir, "session.jsonl"), Buffer.byteLength(prefix)).map((item) => item.text),
+		).toEqual(["first ☃"]);
+		expect(() => readTranscriptFileItems(join(dir, "session.jsonl"), -1)).toThrow(/byte boundary/);
 	});
 
 	it("excludes differently named sibling sessions without discarding tool-use history", async () => {

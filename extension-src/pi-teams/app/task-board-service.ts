@@ -1,6 +1,6 @@
 // Durable, session-scoped unified task board. Per-task writes are atomic; the
 // board lock serializes DAG validation, code allocation, claims and reservations.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	mkdirSync,
@@ -12,10 +12,11 @@ import {
 	watch,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isMailboxAddress } from "../domain/mailbox.js";
 import {
 	type BoardTask,
+	DEFAULT_CORRECTIVE_RESERVATIONS,
 	isTaskCode,
 	isTaskId,
 	parseBoardTask,
@@ -25,14 +26,24 @@ import {
 	type TaskExecutionPlan,
 	type TaskOutcome,
 	type TaskProjection,
+	type TaskRecoveryBudget,
+	type TaskRecoveryGrant,
 	type TaskSpec,
 	type TaskStatus,
 } from "../domain/task-board.js";
+import { consumeTaskRecoveryApproval, type TaskRecoveryApproval } from "./task-recovery-approval.js";
+export interface TaskBoardPublicationPort {
+	transact<T>(operation: () => T): T;
+	assertTask(task: Readonly<BoardTask>): void;
+}
 export interface TaskBoardServiceOptions {
 	teamDir: string;
 	self: string;
 	selfMembershipId?: string;
 	now?: () => number;
+	assertWritable?: () => void;
+	/** Optional serialization and private-reference validation hook; not collection authority. */
+	publication?: TaskBoardPublicationPort;
 }
 export type TaskBoardChange = { type: "created" | "updated" | "removed"; task?: TaskProjection; id: string };
 /** Internal compare-and-set identity for reconciliation writes; not a tool parameter. */
@@ -48,24 +59,104 @@ export interface TaskFilters {
 	blocked?: boolean;
 	query?: string;
 }
+export interface TaskWorkUnitStatus {
+	taskId: string;
+	workUnitId: string;
+	initialUsed: number;
+	initialLimit: 1;
+	correctiveUsed: number;
+	correctiveLimit: number;
+	remainingReservations: number;
+	exhausted: boolean;
+	hasUnresolvedAttempt: boolean;
+	approvalFingerprint: string;
+}
+export class TaskCorrectiveBudgetExhaustedError extends Error {
+	readonly workUnitId: string;
+	constructor(workUnitId: string) {
+		super(`Original work unit ${workUnitId} has exhausted its durable execution reservation budget`);
+		this.name = "TaskCorrectiveBudgetExhaustedError";
+		this.workUnitId = workUnitId;
+	}
+}
+export class TaskRecoveryStateError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "TaskRecoveryStateError";
+	}
+}
+interface TaskBoardSnapshot {
+	files?: string[];
+	tasks?: BoardTask[];
+	byId: Map<string, BoardTask | undefined>;
+	byCode: Map<string, BoardTask>;
+	byReference: Map<string, BoardTask>;
+}
 const clone = <T>(v: T): T => structuredClone(v);
+interface CapturedTaskBoardPublication {
+	receiver: TaskBoardPublicationPort;
+	transact: TaskBoardPublicationPort["transact"];
+	assertTask: TaskBoardPublicationPort["assertTask"];
+}
+function isAsyncFunction(value: unknown): boolean {
+	return typeof value === "function" && value.constructor?.name === "AsyncFunction";
+}
+function isThenable(value: unknown): boolean {
+	if ((typeof value !== "object" || value === null) && typeof value !== "function") return false;
+	let then: unknown;
+	try {
+		then = (value as { then?: unknown }).then;
+	} catch (error) {
+		void Promise.reject(error).catch(() => {});
+		return true;
+	}
+	if (typeof then !== "function") return false;
+	void Promise.resolve(value).catch(() => {});
+	return true;
+}
 export class TaskBoardService {
 	readonly taskDir: string;
 	readonly self: string;
 	private readonly selfMembershipId: string | undefined;
 	private readonly now: () => number;
+	private readonly assertWritable: (() => void) | undefined;
+	private readonly publication: CapturedTaskBoardPublication | undefined;
 	private listeners = new Set<(event: TaskBoardChange) => void>();
 	private fsWatcher: ReturnType<typeof watch> | undefined;
 	private watchListeners = new Set<() => void>();
+	private watchTimer: ReturnType<typeof setTimeout> | undefined;
 	constructor(options: TaskBoardServiceOptions) {
 		if (!isMailboxAddress(options.self)) throw new Error("Invalid task board participant name");
 		this.taskDir = join(options.teamDir, "tasks");
 		this.self = options.self;
 		this.selfMembershipId = options.selfMembershipId;
 		this.now = options.now ?? (() => Date.now());
+		this.assertWritable = options.assertWritable;
+		if (options.publication !== undefined) {
+			const receiver = options.publication;
+			const transact = receiver?.transact;
+			const assertTask = receiver?.assertTask;
+			if (!receiver || typeof transact !== "function" || typeof assertTask !== "function")
+				throw new Error("Task publication port requires callable transact and assertTask methods");
+			if (isAsyncFunction(transact) || isAsyncFunction(assertTask))
+				throw new Error("Task publication port methods must be synchronous");
+			this.publication = { receiver, transact, assertTask };
+		} else this.publication = undefined;
+		this.assertWritable?.();
 		mkdirSync(this.taskDir, { recursive: true, mode: 0o700 });
 		chmodSync(this.taskDir, 0o700);
 	}
+	/** Necessary native wiring check: exact port actually captured by this board, not option presence. */
+	assertPublicationInstalled(port: TaskBoardPublicationPort): void {
+		if (
+			!this.publication ||
+			this.publication.receiver !== port ||
+			this.publication.transact !== port.transact ||
+			this.publication.assertTask !== port.assertTask
+		)
+			throw new Error("Task board does not have the exact original publication port installed.");
+	}
+
 	create(input: {
 		title: string;
 		description?: string;
@@ -75,16 +166,44 @@ export class TaskBoardService {
 		executionPlan?: TaskExecutionPlan;
 		assignee?: string;
 		reviewRequested?: boolean;
+		continuationOf?: string;
 	}): TaskProjection {
 		if (typeof input.title !== "string" || !input.title.trim()) throw new Error("Task title must not be empty");
 		return this.withBoardLock(() => {
-			const board = this.scan();
-			const deps = this.resolveDependencies(input.dependencies ?? [], board);
+			const snapshot = this.createSnapshot();
+			const board = this.scan(snapshot);
+			const deps = this.resolveDependencies(input.dependencies ?? [], snapshot);
 			const at = this.now();
 			const code = `T${board.reduce((n, t) => Math.max(n, t.code ? Number(t.code.slice(1)) : 0), 0) + 1}`;
 			if (input.assignee !== undefined && !isMailboxAddress(input.assignee)) throw new Error("Invalid task assignee");
+			const id = randomUUID();
+			let workUnitId: string = id;
+			if (input.continuationOf !== undefined) {
+				if (
+					typeof input.continuationOf !== "string" ||
+					(!isTaskId(input.continuationOf) && !isTaskCode(input.continuationOf))
+				)
+					throw new Error("continuationOf must be an exact task ID or code");
+				const continuation = this.find(input.continuationOf, snapshot);
+				if (!continuation) throw new Error(`Unknown continuation task: ${input.continuationOf}`);
+				const root = this.resolveWorkUnitRoot(continuation, snapshot);
+				this.ensureRecoveryBudget(root, snapshot, true);
+				workUnitId = root.id;
+			}
 			const task: BoardTask = {
-				id: randomUUID(),
+				id,
+				workUnitId,
+				...(workUnitId === id
+					? {
+							recoveryBudget: {
+								version: 1 as const,
+								reservationBaseline: 1 + DEFAULT_CORRECTIVE_RESERVATIONS,
+								initialReserved: false,
+								correctiveReserved: 0,
+								grants: [],
+							},
+						}
+					: {}),
 				code,
 				title: input.title,
 				...(input.description !== undefined ? { description: input.description } : {}),
@@ -103,8 +222,8 @@ export class TaskBoardService {
 			const validated = parseBoardTask({ schemaVersion: TASK_SCHEMA_VERSION, ...task });
 			if (!validated) throw new Error("Invalid task fields");
 			this.write(validated);
-			this.emit({ type: "created", id: task.id, task: this.project(validated) });
-			return this.project(validated);
+			this.emit({ type: "created", id: task.id, task: this.project(validated, snapshot) });
+			return this.project(validated, snapshot);
 		});
 	}
 	update(
@@ -125,7 +244,8 @@ export class TaskBoardService {
 		expectedClaim?: TaskClaimGuard,
 	): TaskProjection {
 		return this.withBoardLock(() => {
-			const task = this.require(input.id);
+			const snapshot = this.createSnapshot();
+			const task = this.require(input.id, snapshot);
 			if (expectedClaim) this.assertClaim(task, expectedClaim);
 			if (
 				input.expectedRequirementRevision !== undefined &&
@@ -162,8 +282,8 @@ export class TaskBoardService {
 					throw new Error("Cannot update outcome while a task execution is active");
 			}
 			if (input.dependencies !== undefined)
-				task.dependencies = this.resolveDependencies(input.dependencies, this.scan(), task.id);
-			if (input.status !== undefined) this.transition(task, input.status, input.outcome);
+				task.dependencies = this.resolveDependencies(input.dependencies, snapshot, task.id);
+			if (input.status !== undefined) this.transition(task, input.status, input.outcome, snapshot);
 			if (input.title !== undefined) {
 				if (!input.title.trim()) throw new Error("Task title must not be empty");
 				task.title = input.title;
@@ -184,12 +304,78 @@ export class TaskBoardService {
 			if (input.outcome !== undefined) task.outcome = clone(input.outcome);
 			if (requirementsChanged) task.requirementRevision++;
 			task.updatedAt = this.now();
+			if (task.workUnitId === task.id) this.ensureRecoveryBudget(task, snapshot, false);
 			const validated = parseBoardTask({ schemaVersion: TASK_SCHEMA_VERSION, ...task });
 			if (!validated) throw new Error("Invalid task fields");
 			this.write(validated);
-			this.emit({ type: "updated", id: task.id, task: this.project(validated) });
-			return this.project(validated);
+			this.emit({ type: "updated", id: task.id, task: this.project(validated, snapshot) });
+			return this.project(validated, snapshot);
 		});
+	}
+	private workUnitStatusFromSnapshot(task: BoardTask, snapshot: TaskBoardSnapshot): TaskWorkUnitStatus {
+		const root = this.resolveWorkUnitRoot(task, snapshot);
+		const budget = this.ensureRecoveryBudget(root, snapshot, false);
+		const unitTasks = this.scan(snapshot)
+			.filter((candidate) => candidate.workUnitId === root.id)
+			.sort((a, b) => a.id.localeCompare(b.id));
+		const initialUsed = budget.initialReserved ? 1 : 0;
+		const correctiveLimit =
+			(budget.reservationBaseline ?? 1 + DEFAULT_CORRECTIVE_RESERVATIONS) - 1 + budget.grants.length;
+		const totalLimit = 1 + correctiveLimit;
+		const used = initialUsed + budget.correctiveReserved;
+		const hasUnresolvedAttempt = unitTasks.some((candidate) =>
+			candidate.attempts.some((attempt) => attempt.status === "running"),
+		);
+		const requirements = unitTasks.map((candidate) => ({
+			id: candidate.id,
+			requirementRevision: candidate.requirementRevision,
+			title: candidate.title,
+			description: candidate.description ?? null,
+			dependencies: candidate.dependencies,
+			executionPlan: candidate.executionPlan ?? null,
+			spec: candidate.spec,
+			context: candidate.context,
+		}));
+		const unresolved = unitTasks.flatMap((candidate) =>
+			candidate.attempts
+				.filter((attempt) => attempt.status === "running")
+				.map((attempt) => ({
+					taskId: candidate.id,
+					runId: attempt.runId,
+					reservationId: attempt.reservationId ?? null,
+				})),
+		);
+		const approvalFingerprint = createHash("sha256")
+			.update(
+				JSON.stringify({
+					board: resolve(this.taskDir),
+					taskId: task.id,
+					rootId: root.id,
+					ledger: {
+						version: budget.version,
+						reservationBaseline: budget.reservationBaseline,
+						initialReserved: budget.initialReserved,
+						correctiveReserved: budget.correctiveReserved,
+						grants: budget.grants,
+					},
+					requirements,
+					unresolved,
+				}),
+			)
+			.digest("hex");
+		const remainingReservations = Math.max(0, totalLimit - used);
+		return {
+			taskId: task.id,
+			workUnitId: root.id,
+			initialUsed,
+			initialLimit: 1,
+			correctiveUsed: budget.correctiveReserved,
+			correctiveLimit,
+			remainingReservations,
+			exhausted: remainingReservations === 0,
+			hasUnresolvedAttempt,
+			approvalFingerprint,
+		};
 	}
 	private hasExplicitOutcome(outcome: TaskOutcome | undefined): boolean {
 		return (
@@ -207,10 +393,15 @@ export class TaskBoardService {
 			...(patch.scope !== undefined ? { scope: { ...current.scope, ...patch.scope } } : {}),
 		};
 	}
-	private transition(task: BoardTask, status: TaskStatus, outcome?: TaskOutcome): void {
+	private transition(
+		task: BoardTask,
+		status: TaskStatus,
+		outcome: TaskOutcome | undefined,
+		snapshot: TaskBoardSnapshot,
+	): void {
 		if (status === "in_progress") {
 			if (task.status === "pending") {
-				const blockers = this.blockedBy(task);
+				const blockers = this.blockedBy(task, snapshot);
 				if (blockers.length) throw new Error(`${this.label(task)} is blocked by: ${blockers.join(", ")}`);
 				task.status = status;
 				task.owner = this.self;
@@ -266,12 +457,13 @@ export class TaskBoardService {
 	}
 	cancel(input: { id: string }): TaskProjection {
 		return this.withBoardLock(() => {
-			const task = this.require(input.id);
+			const snapshot = this.createSnapshot();
+			const task = this.require(input.id, snapshot);
 			if (task.attempts.some((attempt) => attempt.status === "running"))
 				throw new Error("Cannot cancel a task while an execution is active");
 			if (task.status !== "pending")
 				throw new Error(`Only pending tasks can be cancelled: ${this.label(task)} is ${task.status}`);
-			const deps = this.scan()
+			const deps = this.scan(snapshot)
 				.filter((x) => x.id !== task.id && x.dependencies.includes(task.id))
 				.sort(
 					(a, b) =>
@@ -283,25 +475,70 @@ export class TaskBoardService {
 			task.status = "cancelled";
 			task.updatedAt = this.now();
 			this.write(task);
-			this.emit({ type: "updated", id: task.id, task: this.project(task) });
-			return this.project(task);
+			this.emit({ type: "updated", id: task.id, task: this.project(task, snapshot) });
+			return this.project(task, snapshot);
 		});
 	}
 	edit(input: { id: string; description: string }): TaskProjection {
 		return this.update({ id: input.id, description: input.description });
 	}
 	get(id: string): TaskProjection | undefined {
-		const t = this.find(id);
-		return t ? this.project(t) : undefined;
+		const snapshot = this.createSnapshot();
+		const task = this.find(id, snapshot);
+		return task ? this.project(task, snapshot) : undefined;
+	}
+	workUnitStatus(id: string): TaskWorkUnitStatus {
+		return this.withBoardLock(() => {
+			const snapshot = this.createSnapshot();
+			const task = this.require(id, snapshot);
+			return this.workUnitStatusFromSnapshot(task, snapshot);
+		});
+	}
+	grantRecovery(id: string, approval: TaskRecoveryApproval): TaskRecoveryGrant {
+		return this.withBoardLock(() => {
+			const snapshot = this.createSnapshot();
+			const task = this.require(id, snapshot);
+			const status = this.workUnitStatusFromSnapshot(task, snapshot);
+			if (!status.exhausted)
+				throw new TaskRecoveryStateError(
+					"Recovery allowance can be granted only after the work-unit budget is exhausted",
+				);
+			if (status.hasUnresolvedAttempt)
+				throw new TaskRecoveryStateError("Recovery allowance cannot be granted while a linked attempt is unresolved");
+			if (status.initialUsed + status.correctiveUsed > status.initialLimit + status.correctiveLimit)
+				throw new TaskRecoveryStateError(
+					"Recovery approval is invalid: stored usage exceeds its fixed capacity; reconcile the ledger first",
+				);
+			if (!consumeTaskRecoveryApproval(approval, this, task.id, status.workUnitId, status.approvalFingerprint))
+				throw new TaskRecoveryStateError(
+					"Recovery approval is invalid, stale, already used, or bound to another board/task",
+				);
+			const root = this.readFromSnapshot(snapshot, status.workUnitId);
+			if (!root) throw new TaskRecoveryStateError(`Original work-unit root ${status.workUnitId} is missing`);
+			const budget = this.ensureRecoveryBudget(root, snapshot, false);
+			const grant: TaskRecoveryGrant = {
+				grantId: randomUUID(),
+				grantedAt: this.now(),
+				reason: "User confirmed one additional corrective reservation",
+				source: "direct-user-command",
+			};
+			root.recoveryBudget = { ...budget, grants: [...budget.grants, grant] };
+			root.updatedAt = this.now();
+			this.write(root);
+			this.emit({ type: "updated", id: root.id, task: this.project(root, snapshot) });
+			return clone(grant);
+		});
 	}
 	list(filters: TaskFilters = {}): TaskProjection[] {
+		const snapshot = this.createSnapshot();
 		const query = filters.query?.trim().toLocaleLowerCase();
-		return this.scan()
+		return this.scan(snapshot)
 			.filter((task) => {
 				if (filters.status !== undefined && task.status !== filters.status) return false;
 				if (filters.assignee !== undefined && task.assignee !== filters.assignee) return false;
 				if (filters.owner !== undefined && task.owner !== filters.owner) return false;
-				if (filters.blocked !== undefined && this.blockedBy(task).length > 0 !== filters.blocked) return false;
+				if (filters.blocked !== undefined && this.blockedBy(task, snapshot).length > 0 !== filters.blocked)
+					return false;
 				return (
 					!query ||
 					`${task.code ?? task.id} ${task.title} ${task.description ?? ""}`.toLocaleLowerCase().includes(query)
@@ -312,7 +549,7 @@ export class TaskBoardService {
 					(Number(a.code?.slice(1)) || Number.MAX_SAFE_INTEGER) -
 						(Number(b.code?.slice(1)) || Number.MAX_SAFE_INTEGER) || a.createdAt - b.createdAt,
 			)
-			.map((t) => this.project(t));
+			.map((task) => this.project(task, snapshot));
 	}
 	subscribe(listener: (event: TaskBoardChange) => void): () => void {
 		this.listeners.add(listener);
@@ -321,28 +558,40 @@ export class TaskBoardService {
 	dispose(): void {
 		this.fsWatcher?.close();
 		this.fsWatcher = undefined;
+		if (this.watchTimer !== undefined) clearTimeout(this.watchTimer);
+		this.watchTimer = undefined;
 		this.watchListeners.clear();
 		this.listeners.clear();
 	}
 	watch(listener: () => void): () => void {
 		this.watchListeners.add(listener);
 		if (!this.fsWatcher)
-			this.fsWatcher = watch(this.taskDir, () => {
-				for (const observer of this.watchListeners) {
-					try {
-						observer();
-					} catch (error) {
-						console.warn(
-							`[pi-teams] Task board watcher failed: ${error instanceof Error ? error.message : String(error)}`,
-						);
-					}
+			this.fsWatcher = watch(this.taskDir, (_event, filename) => {
+				if (filename !== null && filename !== undefined) {
+					const name = filename.toString();
+					if (!name.endsWith(".json") || name === "board.json") return;
 				}
+				if (this.watchTimer !== undefined) return;
+				this.watchTimer = setTimeout(() => {
+					this.watchTimer = undefined;
+					for (const observer of this.watchListeners) {
+						try {
+							observer();
+						} catch (error) {
+							console.warn(
+								`[pi-teams] Task board watcher failed: ${error instanceof Error ? error.message : String(error)}`,
+							);
+						}
+					}
+				}, 10);
 			});
 		return () => {
 			this.watchListeners.delete(listener);
 			if (this.watchListeners.size === 0) {
 				this.fsWatcher?.close();
 				this.fsWatcher = undefined;
+				if (this.watchTimer !== undefined) clearTimeout(this.watchTimer);
+				this.watchTimer = undefined;
 			}
 		};
 	}
@@ -356,7 +605,8 @@ export class TaskBoardService {
 	}
 	bindOwnerMembership(id: string, membershipId: string | undefined, expectedClaim?: TaskClaimGuard): TaskProjection {
 		return this.withBoardLock(() => {
-			const task = this.require(id);
+			const snapshot = this.createSnapshot();
+			const task = this.require(id, snapshot);
 			if (expectedClaim) {
 				this.assertClaim(task, expectedClaim);
 				if (
@@ -378,16 +628,17 @@ export class TaskBoardService {
 			if (membershipId !== undefined) task.ownerMembershipId = membershipId;
 			task.updatedAt = this.now();
 			this.write(task);
-			return this.project(task);
+			return this.project(task, snapshot);
 		});
 	}
 
 	reserveAttempt(id: string, runId: string): TaskAttempt {
 		return this.withBoardLock(() => {
-			const t = this.require(id);
+			const snapshot = this.createSnapshot();
+			const t = this.require(id, snapshot);
 			if (t.status !== "in_progress" || t.owner !== this.self)
 				throw new Error("Execution requires an in_progress task owned by the caller");
-			return this.reserveAttemptCore(t, runId);
+			return this.reserveAttemptCore(t, runId, snapshot);
 		});
 	}
 	reserveExecution(
@@ -409,7 +660,8 @@ export class TaskBoardService {
 		};
 	} {
 		return this.withBoardLock(() => {
-			const task = this.require(id);
+			const snapshot = this.createSnapshot();
+			const task = this.require(id, snapshot);
 			if (expectedStatus !== undefined && task.status !== expectedStatus)
 				throw new Error(`Task status is stale (expected ${expectedStatus}, current ${task.status})`);
 			if (expectedRequirementRevision !== undefined && task.requirementRevision !== expectedRequirementRevision)
@@ -436,7 +688,7 @@ export class TaskBoardService {
 				...(task.ownerReservationId !== undefined ? { ownerReservationId: task.ownerReservationId } : {}),
 			};
 			if (task.status === "pending") {
-				const blockers = this.blockedBy(task);
+				const blockers = this.blockedBy(task, snapshot);
 				if (blockers.length) throw new Error(`${this.label(task)} is blocked by: ${blockers.join(", ")}`);
 				task.status = "in_progress";
 				task.owner = owner;
@@ -450,14 +702,29 @@ export class TaskBoardService {
 			}
 			// Publish a verifiable claim with the reservation, before observers or shutdown can inspect it.
 			if (ownerMembershipId !== undefined) task.ownerMembershipId = ownerMembershipId;
-			const attempt = this.reserveAttemptCore(task, reservationId);
-			return { attempt, task: this.project(task), previous };
+			const attempt = this.reserveAttemptCore(task, reservationId, snapshot);
+			return { attempt, task: this.project(task, snapshot), previous };
 		});
 	}
-	private reserveAttemptCore(t: BoardTask, runId: string): TaskAttempt {
+	private reserveAttemptCore(t: BoardTask, runId: string, snapshot: TaskBoardSnapshot): TaskAttempt {
 		if (t.attempts.some((a) => a.status === "running")) throw new Error("Task already has an active attempt");
+		const reservation = this.reserveWorkUnitSlot(t, snapshot);
+		if (reservation.root.id !== t.id) {
+			reservation.root.recoveryBudget = reservation.nextBudget;
+			reservation.root.updatedAt = this.now();
+			this.write(reservation.root);
+			this.emit({
+				type: "updated",
+				id: reservation.root.id,
+				task: this.project(reservation.root, snapshot),
+			});
+		} else {
+			t.recoveryBudget = reservation.nextBudget;
+		}
 		const a: TaskAttempt = {
 			runId,
+			workUnitId: t.workUnitId as string,
+			reservationKind: reservation.kind,
 			...(t.owner !== undefined ? { teammateName: t.owner } : {}),
 			reservationId: runId,
 			startedAt: this.now(),
@@ -476,8 +743,85 @@ export class TaskBoardService {
 		t.ownerReservationId = runId;
 		t.updatedAt = this.now();
 		this.write(t);
-		this.emit({ type: "updated", id: t.id, task: this.project(t) });
+		this.emit({ type: "updated", id: t.id, task: this.project(t, snapshot) });
 		return clone(a);
+	}
+	private reserveWorkUnitSlot(
+		task: BoardTask,
+		snapshot: TaskBoardSnapshot,
+	): { root: BoardTask; kind: "initial" | "corrective"; nextBudget: TaskRecoveryBudget } {
+		const root = this.resolveWorkUnitRoot(task, snapshot);
+		const budget = this.ensureRecoveryBudget(root, snapshot, true);
+		const unitTasks = this.scan(snapshot).filter((candidate) => candidate.workUnitId === root.id);
+		if (unitTasks.some((candidate) => candidate.attempts.some((attempt) => attempt.status === "running")))
+			throw new TaskRecoveryStateError(`Original work unit ${root.id} already has an unresolved running attempt`);
+		const used = Number(budget.initialReserved) + budget.correctiveReserved;
+		const limit = (budget.reservationBaseline ?? 1 + DEFAULT_CORRECTIVE_RESERVATIONS) + budget.grants.length;
+		if (used >= limit) throw new TaskCorrectiveBudgetExhaustedError(root.id);
+		const kind = budget.initialReserved ? "corrective" : "initial";
+		return {
+			root,
+			kind,
+			nextBudget: {
+				...budget,
+				initialReserved: true,
+				correctiveReserved: budget.correctiveReserved + (kind === "corrective" ? 1 : 0),
+				grants: clone(budget.grants),
+			},
+		};
+	}
+	private resolveWorkUnitRoot(task: BoardTask, snapshot: TaskBoardSnapshot): BoardTask {
+		const workUnitId = task.workUnitId;
+		if (!workUnitId || !isTaskId(workUnitId))
+			throw new TaskRecoveryStateError(`Task ${task.id} has no valid original work-unit identity`);
+		const root = this.readFromSnapshot(snapshot, workUnitId);
+		if (!root || root.id !== workUnitId)
+			throw new TaskRecoveryStateError(`Original work-unit root ${workUnitId} is missing; recovery is required`);
+		if (root.workUnitId !== root.id)
+			throw new TaskRecoveryStateError(`Original work-unit lineage for task ${task.id} is contradictory`);
+		return root;
+	}
+	private ensureRecoveryBudget(
+		root: BoardTask,
+		snapshot: TaskBoardSnapshot,
+		persistMigration: boolean,
+	): TaskRecoveryBudget {
+		if (root.workUnitId !== root.id)
+			throw new TaskRecoveryStateError(`Task ${root.id} is not an original work-unit root`);
+		const unitTasks = this.scan(snapshot).filter((candidate) => candidate.workUnitId === root.id);
+		const attemptCount = unitTasks.reduce((count, candidate) => count + candidate.attempts.length, 0);
+		if (!root.recoveryBudget) {
+			root.recoveryBudget = {
+				version: 1,
+				reservationBaseline: Math.max(1 + DEFAULT_CORRECTIVE_RESERVATIONS, attemptCount),
+				initialReserved: attemptCount > 0,
+				correctiveReserved: Math.max(0, attemptCount - 1),
+				grants: [],
+			};
+			if (persistMigration) {
+				root.updatedAt = this.now();
+				this.write(root);
+				this.emit({ type: "updated", id: root.id, task: this.project(root, snapshot) });
+			}
+		} else {
+			if (root.recoveryBudget.reservationBaseline === undefined) {
+				const legacyAttempts = unitTasks.reduce(
+					(count, candidate) =>
+						count + candidate.attempts.filter((attempt) => attempt.reservationKind === undefined).length,
+					0,
+				);
+				root.recoveryBudget.reservationBaseline = Math.max(1 + DEFAULT_CORRECTIVE_RESERVATIONS, legacyAttempts);
+				if (persistMigration) {
+					root.updatedAt = this.now();
+					this.write(root);
+					this.emit({ type: "updated", id: root.id, task: this.project(root, snapshot) });
+				}
+			}
+			const reserved = Number(root.recoveryBudget.initialReserved) + root.recoveryBudget.correctiveReserved;
+			if (reserved < attemptCount)
+				throw new TaskRecoveryStateError(`Original work-unit budget for ${root.id} contradicts its durable attempts`);
+		}
+		return root.recoveryBudget;
 	}
 	rollbackReservation(
 		id: string,
@@ -491,7 +835,8 @@ export class TaskBoardService {
 		},
 	): TaskProjection {
 		return this.withBoardLock(() => {
-			const task = this.require(id);
+			const snapshot = this.createSnapshot();
+			const task = this.require(id, snapshot);
 			const attempt = task.attempts.find((item) => item.reservationId === reservationId);
 			if (attempt?.status === "running")
 				Object.assign(attempt, { status: "failed" as const, error, settledAt: this.now() });
@@ -504,13 +849,14 @@ export class TaskBoardService {
 			else delete task.ownerReservationId;
 			task.updatedAt = this.now();
 			this.write(task);
-			this.emit({ type: "updated", id: task.id, task: this.project(task) });
-			return this.project(task);
+			this.emit({ type: "updated", id: task.id, task: this.project(task, snapshot) });
+			return this.project(task, snapshot);
 		});
 	}
 	bindAttempt(id: string, reservationId: string, runId: string, membershipId?: string): TaskProjection {
 		return this.withBoardLock(() => {
-			const t = this.require(id);
+			const snapshot = this.createSnapshot();
+			const t = this.require(id, snapshot);
 			const a = t.attempts.find((x) => x.reservationId === reservationId);
 			if (!a || (a.status !== "running" && a.runId !== runId))
 				throw new Error("Task execution reservation is no longer active");
@@ -530,27 +876,35 @@ export class TaskBoardService {
 			if (membershipId !== undefined) a.membershipId = membershipId;
 			t.updatedAt = this.now();
 			this.write(t);
-			this.emit({ type: "updated", id: t.id, task: this.project(t) });
-			return this.project(t);
+			this.emit({ type: "updated", id: t.id, task: this.project(t, snapshot) });
+			return this.project(t, snapshot);
 		});
 	}
 	settleAttempt(id: string, runId: string, result: Partial<TaskAttempt>): TaskProjection {
 		return this.withBoardLock(() => {
-			const t = this.require(id);
+			const snapshot = this.createSnapshot();
+			const t = this.require(id, snapshot);
 			const a = t.attempts.find((x) => x.runId === runId || x.reservationId === runId);
-			if (a?.status !== "running") return this.project(t);
+			if (a?.status !== "running") return this.project(t, snapshot);
+			const workUnitId = a.workUnitId;
+			const reservationKind = a.reservationKind;
 			Object.assign(a, clone(result));
+			if (workUnitId === undefined) delete a.workUnitId;
+			else a.workUnitId = workUnitId;
+			if (reservationKind === undefined) delete a.reservationKind;
+			else a.reservationKind = reservationKind;
 			if (a.status === "running") throw new Error("Attempt settlement must be terminal");
 			t.updatedAt = this.now();
 			this.write(t);
-			this.emit({ type: "updated", id: t.id, task: this.project(t) });
-			return this.project(t);
+			this.emit({ type: "updated", id: t.id, task: this.project(t, snapshot) });
+			return this.project(t, snapshot);
 		});
 	}
-	private resolveDependencies(refs: string[], board: BoardTask[], selfId?: string): string[] {
+	private resolveDependencies(refs: string[], snapshot: TaskBoardSnapshot, selfId?: string): string[] {
 		if (!Array.isArray(refs) || !refs.every(isTaskId)) throw new Error("Dependencies must reference existing task IDs");
+		const board = this.scan(snapshot);
 		const ids = refs.map((ref) => {
-			const dep = board.find((t) => t.id === ref || t.code === ref);
+			const dep = snapshot.byReference.get(ref);
 			if (!dep) throw new Error(`Unknown task dependency: ${ref}`);
 			return dep.id;
 		});
@@ -568,33 +922,65 @@ export class TaskBoardService {
 		seen.add(from);
 		return (graph.get(from) ?? []).some((n) => this.reaches(n, target, graph, seen));
 	}
-	private blockedBy(t: BoardTask): string[] {
-		return t.dependencies.flatMap((id) => {
-			const d = this.read(id);
-			return d?.status === "completed" ? [] : [d?.code ?? id];
+	private blockedBy(task: BoardTask, snapshot: TaskBoardSnapshot): string[] {
+		return task.dependencies.flatMap((id) => {
+			const dependency = this.readFromSnapshot(snapshot, id);
+			return dependency?.status === "completed" ? [] : [dependency?.code ?? id];
 		});
 	}
-	private project(t: BoardTask): TaskProjection {
+	private project(task: BoardTask, snapshot: TaskBoardSnapshot): TaskProjection {
+		const dependencies = task.dependencies.map((id) => ({ id, task: this.readFromSnapshot(snapshot, id) }));
 		return {
-			...clone(t),
-			dependencies: t.dependencies.map((id) => this.read(id)?.code ?? id),
-			blockedBy: this.blockedBy(t),
+			...clone(task),
+			dependencies: dependencies.map(({ id, task: dependency }) => dependency?.code ?? id),
+			blockedBy: dependencies.flatMap(({ id, task: dependency }) =>
+				dependency?.status === "completed" ? [] : [dependency?.code ?? id],
+			),
 		};
 	}
-	private require(id: string): BoardTask {
-		const t = this.find(id);
-		if (!t) throw new Error(`Unknown task: ${id}`);
-		return t;
+	private require(id: string, snapshot: TaskBoardSnapshot): BoardTask {
+		const task = this.find(id, snapshot);
+		if (!task) throw new Error(`Unknown task: ${id}`);
+		return task;
 	}
-	private find(id: string): BoardTask | undefined {
-		const direct = this.read(id);
-		return direct ?? (isTaskCode(id) ? this.scan().find((t) => t.code === id) : undefined);
+	private find(id: string, snapshot: TaskBoardSnapshot): BoardTask | undefined {
+		if (!isTaskCode(id)) return this.readFromSnapshot(snapshot, id);
+		if (this.taskFiles(snapshot).includes(`${id}.json`)) {
+			const direct = this.readFromSnapshot(snapshot, id);
+			if (direct) return direct;
+		}
+		this.scan(snapshot);
+		return snapshot.byCode.get(id);
 	}
-	private scan(): BoardTask[] {
-		return readdirSync(this.taskDir)
-			.filter((n) => n.endsWith(".json") && n !== "board.json")
-			.map((n) => this.read(n.slice(0, -5)))
-			.filter((t): t is BoardTask => !!t);
+	private createSnapshot(): TaskBoardSnapshot {
+		return { byId: new Map(), byCode: new Map(), byReference: new Map() };
+	}
+	private readFromSnapshot(snapshot: TaskBoardSnapshot, id: string): BoardTask | undefined {
+		if (!snapshot.byId.has(id)) {
+			const task = this.read(id);
+			snapshot.byId.set(id, task);
+			if (task?.code && !snapshot.byCode.has(task.code)) snapshot.byCode.set(task.code, task);
+		}
+		return snapshot.byId.get(id);
+	}
+	private taskFiles(snapshot: TaskBoardSnapshot): string[] {
+		if (snapshot.files === undefined)
+			snapshot.files = readdirSync(this.taskDir).filter((name) => name.endsWith(".json") && name !== "board.json");
+		return snapshot.files;
+	}
+	private scan(snapshot: TaskBoardSnapshot): BoardTask[] {
+		if (snapshot.tasks) return snapshot.tasks;
+		snapshot.tasks = this.taskFiles(snapshot)
+			.map((name) => this.readFromSnapshot(snapshot, name.slice(0, -5)))
+			.filter((task): task is BoardTask => !!task);
+		snapshot.byCode.clear();
+		snapshot.byReference.clear();
+		for (const task of snapshot.tasks) {
+			if (task.code && !snapshot.byCode.has(task.code)) snapshot.byCode.set(task.code, task);
+			if (!snapshot.byReference.has(task.id)) snapshot.byReference.set(task.id, task);
+			if (task.code && !snapshot.byReference.has(task.code)) snapshot.byReference.set(task.code, task);
+		}
+		return snapshot.tasks;
 	}
 	private read(id: string): BoardTask | undefined {
 		try {
@@ -608,15 +994,44 @@ export class TaskBoardService {
 		}
 	}
 	private write(t: BoardTask): void {
+		if (!t.workUnitId) throw new TaskRecoveryStateError(`Task ${t.id} has no original work-unit identity`);
+		if (t.workUnitId === t.id && !t.recoveryBudget) t.recoveryBudget = this.reconstructRecoveryBudget(t.id, t);
+		const validated = parseBoardTask({ schemaVersion: TASK_SCHEMA_VERSION, ...t });
+		if (!validated) throw new Error(`Invalid task fields for ${t.id}`);
+		const publication = this.publication;
+		if (publication) {
+			const result = publication.assertTask.call(publication.receiver, clone(validated));
+			if (isThenable(result)) throw new Error("Task publication assertTask must be synchronous");
+		}
 		const target = join(this.taskDir, `${t.id}.json`),
 			tmp = join(this.taskDir, `.${t.id}.${randomUUID()}.tmp`);
 		try {
-			writeFileSync(tmp, JSON.stringify({ schemaVersion: TASK_SCHEMA_VERSION, ...t }), { mode: 0o600, flag: "wx" });
+			writeFileSync(tmp, JSON.stringify({ schemaVersion: TASK_SCHEMA_VERSION, ...validated }), {
+				mode: 0o600,
+				flag: "wx",
+			});
 			chmodSync(tmp, 0o600);
 			renameSync(tmp, target);
 		} finally {
 			rmSync(tmp, { force: true });
 		}
+	}
+	private reconstructRecoveryBudget(workUnitId: string, currentRoot?: BoardTask): TaskRecoveryBudget {
+		const snapshot = this.createSnapshot();
+		const unitTasks = this.scan(snapshot).filter((task) => task.workUnitId === workUnitId);
+		if (currentRoot) {
+			const index = unitTasks.findIndex((task) => task.id === currentRoot.id);
+			if (index === -1) unitTasks.push(currentRoot);
+			else unitTasks[index] = currentRoot;
+		}
+		const attemptCount = unitTasks.reduce((count, task) => count + task.attempts.length, 0);
+		return {
+			version: 1,
+			reservationBaseline: Math.max(1 + DEFAULT_CORRECTIVE_RESERVATIONS, attemptCount),
+			initialReserved: attemptCount > 0,
+			correctiveReserved: Math.max(0, attemptCount - 1),
+			grants: [],
+		};
 	}
 	/**
 	 * Serializes every board.lock unlink. This marker is never auto-recovered:
@@ -663,6 +1078,56 @@ export class TaskBoardService {
 		}
 	}
 	private withBoardLock<T>(fn: () => T): T {
+		if (!this.publication) return this.withBoardLockBody(fn);
+		const publication = this.publication;
+		let state: "ready" | "running" | "completed" | "closed" = "ready";
+		let result!: T;
+		let operationError: unknown;
+		let hasOperationError = false;
+		let invalidInvocation = false;
+		let operationCompleted = false;
+		const operation = (): T => {
+			if (state !== "ready") {
+				invalidInvocation = true;
+				throw new Error("Task publication transaction operation is closed or already invoked");
+			}
+			state = "running";
+			try {
+				result = this.withBoardLockBody(fn);
+				return result;
+			} catch (error) {
+				operationError = error;
+				hasOperationError = true;
+				throw error;
+			} finally {
+				operationCompleted = true;
+				if (state === "running") state = "completed";
+			}
+		};
+		let transactionResult: unknown;
+		let transactionError: unknown;
+		let hasTransactionError = false;
+		try {
+			transactionResult = publication.transact.call(publication.receiver, operation);
+		} catch (error) {
+			transactionError = error;
+			hasTransactionError = true;
+		} finally {
+			state = "closed";
+		}
+		if (isThenable(transactionResult)) throw new Error("Task publication transact must be synchronous");
+		if (invalidInvocation)
+			throw new Error("Task publication transaction operation must run exactly once synchronously");
+		if (hasOperationError) throw operationError;
+		if (hasTransactionError) throw transactionError;
+		if (!operationCompleted)
+			throw new Error("Task publication transaction must invoke its operation synchronously exactly once");
+		if (!Object.is(result, transactionResult))
+			throw new Error("Task publication transact must return its operation result synchronously");
+		return result;
+	}
+	private withBoardLockBody<T>(fn: () => T): T {
+		this.assertWritable?.();
 		const lock = join(this.taskDir, "board.lock");
 		const token = `${process.pid}:${randomUUID()}`;
 		const acquire = (): boolean => {

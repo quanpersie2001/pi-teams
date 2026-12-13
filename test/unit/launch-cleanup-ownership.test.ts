@@ -47,7 +47,7 @@ it.each([false, true])(
 			description: "test",
 			prompt: "work",
 			systemPrompt: "",
-			promptMode: "text",
+			promptMode: "append",
 			cwd,
 			configCwd: cwd,
 			background: true,
@@ -165,6 +165,11 @@ it.each([false, true])(
 			},
 			alive: async () => true,
 			cleanupExited: async () => false,
+			async recoverForCleanup(handle) {
+				return cleanupAllowed
+					? { ...handle, pid: 12346, identity: { panePid: "12346", serverPid: "23456" } }
+					: undefined;
+			},
 			async terminate() {
 				if (!cleanupAllowed) throw new Error("viewer exit unverified");
 			},
@@ -173,7 +178,7 @@ it.each([false, true])(
 			childId,
 			pid: 12345,
 			execution: "running",
-			transcript: { items: [], cursor: 0 },
+			transcript: { items: [], cursor: 0, offset: 0, truncated: false },
 			seq: 0,
 		}));
 		if (registered)
@@ -187,7 +192,7 @@ it.each([false, true])(
 				description: "test",
 				prompt: "work",
 				systemPrompt: "",
-				promptMode: "text",
+				promptMode: "append",
 				cwd,
 				configCwd: cwd,
 				background: true,

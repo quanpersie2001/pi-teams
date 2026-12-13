@@ -5,6 +5,9 @@ import type { TranscriptItem, TranscriptSnapshot } from "./transcript.js";
 export const CHILD_PROTOCOL_VERSION = 2 as const;
 export const CHILD_MAX_FRAME_BYTES = 1024 * 1024;
 export const CHILD_MAX_ID_LENGTH = 128;
+export const CHILD_RUN_INDEX_MAX_IDS = 128;
+export const CHILD_RUN_INDEX_MAX_RUN_ID_LENGTH = 121;
+export const CHILD_RUN_INDEX_MAX_REASON_LENGTH = 256;
 
 export type ChildExecution = "idle" | "running";
 export type ChildOutcomeStatus = "completed" | "stopped" | "failed";
@@ -15,7 +18,8 @@ export type ChildEventName =
 	| "activity"
 	| "usage"
 	| "focus"
-	| "mailbox_assignment";
+	| "mailbox_assignment"
+	| "mailbox_trace";
 export type ChildRpcMethod =
 	| "hello"
 	| "state"
@@ -24,7 +28,8 @@ export type ChildRpcMethod =
 	| "abort"
 	| "control"
 	| "shutdown"
-	| "admit_assignment";
+	| "admit_assignment"
+	| "quiesce_run_index";
 
 export interface ChildBootstrap {
 	childId: string;
@@ -46,6 +51,9 @@ export interface ChildBootstrap {
 	tools?: string[];
 	maxTurns?: number;
 	graceTurns?: number;
+	/** Captured parent budget policy; not an ownership/disposal proof. */
+	disableCacheWarming?: boolean;
+	traceMetadata?: boolean;
 	/** Team directory `.pi/teams/t/<team-id>/`; present for named teammates (mailbox/board context, ADR 0007). */
 	teamDir?: string;
 	/** Per-team mailbox HMAC key; delivered only through the authenticated bootstrap file (0600). */
@@ -87,10 +95,13 @@ export interface ChildFocusModel {
 
 export interface ChildSessionUsage {
 	scope: "session";
+	sourceId?: string;
 	inputTokens: number;
 	outputTokens: number;
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
+	tokensComplete?: boolean;
+	cacheWarmingDisabled?: boolean;
 	cost?: number;
 }
 
@@ -150,6 +161,18 @@ export interface ChildIdentity {
 	childId: string;
 	token: string;
 }
+
+type ChildRunIndexFinalityBase = {
+	version: 1;
+	childId: string;
+	pid: number;
+	finalSeq: number;
+	runIds: readonly string[];
+};
+
+export type ChildRunIndexFinality =
+	| Readonly<ChildRunIndexFinalityBase & { state: "complete" }>
+	| Readonly<ChildRunIndexFinalityBase & { state: "incomplete"; reason: string }>;
 
 export interface ChildRequest {
 	id: string;
@@ -217,12 +240,80 @@ export function parseChildRequest(value: unknown): ChildRequest {
 		method !== "abort" &&
 		method !== "control" &&
 		method !== "admit_assignment" &&
-		method !== "shutdown"
+		method !== "shutdown" &&
+		method !== "quiesce_run_index"
 	) {
 		throw new ChildProtocolError("invalid_request", "Unknown child RPC method");
 	}
 	if (!isRecord(value.params)) throw new ChildProtocolError("invalid_request", "params must be a JSON object");
 	return { id, method, params: value.params };
+}
+
+export function parseChildRunIndexFinality(value: unknown, expectedChildId: string): ChildRunIndexFinality {
+	if (!isRecord(value) || value.version !== 1) {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has an invalid version or shape");
+	}
+	if (typeof value.childId !== "string" || value.childId.length === 0 || value.childId.length > CHILD_MAX_ID_LENGTH) {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has an invalid childId");
+	}
+	if (value.childId !== expectedChildId) {
+		throw new ChildProtocolError("identity_mismatch", "Child run-index identity does not match the connected child");
+	}
+	if (!Number.isSafeInteger(value.pid) || (value.pid as number) <= 0) {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has an invalid pid");
+	}
+	if (!Number.isSafeInteger(value.finalSeq) || (value.finalSeq as number) < 0) {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has an invalid final sequence");
+	}
+	if (value.state !== "complete" && value.state !== "incomplete") {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has an invalid state");
+	}
+	const expectedKeys =
+		value.state === "complete"
+			? ["version", "childId", "pid", "finalSeq", "state", "runIds"]
+			: ["version", "childId", "pid", "finalSeq", "state", "runIds", "reason"];
+	const keys = Object.keys(value);
+	if (
+		keys.length !== expectedKeys.length ||
+		keys.some((key) => !expectedKeys.includes(key)) ||
+		expectedKeys.some((key) => !Object.hasOwn(value, key))
+	) {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has unexpected fields");
+	}
+	if (!Array.isArray(value.runIds) || value.runIds.length > CHILD_RUN_INDEX_MAX_IDS) {
+		throw new ChildProtocolError("invalid_run_index", "Child run-index finality has too many run IDs");
+	}
+	const runIds: string[] = [];
+	let previous: string | undefined;
+	for (const runId of value.runIds) {
+		if (
+			typeof runId !== "string" ||
+			runId.length === 0 ||
+			runId.length > CHILD_RUN_INDEX_MAX_RUN_ID_LENGTH ||
+			(previous !== undefined && previous >= runId)
+		) {
+			throw new ChildProtocolError("invalid_run_index", "Child run-index IDs must be bounded, unique, and sorted");
+		}
+		runIds.push(runId);
+		previous = runId;
+	}
+	if (
+		value.state === "incomplete" &&
+		(typeof value.reason !== "string" ||
+			value.reason.length === 0 ||
+			value.reason.length > CHILD_RUN_INDEX_MAX_REASON_LENGTH)
+	) {
+		throw new ChildProtocolError("invalid_run_index", "Incomplete child run-index finality requires a bounded reason");
+	}
+	const base = {
+		version: 1 as const,
+		childId: value.childId,
+		pid: value.pid as number,
+		finalSeq: value.finalSeq as number,
+		runIds: Object.freeze(runIds),
+	};
+	if (value.state === "complete") return Object.freeze({ ...base, state: "complete" as const });
+	return Object.freeze({ ...base, state: "incomplete" as const, reason: value.reason as string });
 }
 
 export function parseChildIdentity(value: unknown): ChildIdentity {
@@ -295,8 +386,16 @@ function assertChildFocus(value: unknown): boolean {
 	if (value.sessionUsage !== undefined) {
 		const usage = value.sessionUsage;
 		if (!isRecord(usage) || usage.scope !== "session") return false;
+		if (
+			usage.sourceId !== undefined &&
+			(typeof usage.sourceId !== "string" || !/^native:[\da-f]{64}$/.test(usage.sourceId))
+		)
+			return false;
+		if (usage.tokensComplete !== undefined && typeof usage.tokensComplete !== "boolean") return false;
+		if (usage.cacheWarmingDisabled !== undefined && typeof usage.cacheWarmingDisabled !== "boolean") return false;
 		for (const name of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"]) {
 			if (typeof usage[name] !== "number" || !Number.isFinite(usage[name]) || usage[name] < 0) return false;
+			if (usage.tokensComplete === true && !Number.isSafeInteger(usage[name])) return false;
 		}
 		if (usage.cost !== undefined && (typeof usage.cost !== "number" || !Number.isFinite(usage.cost) || usage.cost < 0))
 			return false;
@@ -429,6 +528,7 @@ export function isChildEvent(value: unknown, childId: string): value is ChildEve
 			value.event === "activity" ||
 			value.event === "usage" ||
 			value.event === "mailbox_assignment" ||
+			value.event === "mailbox_trace" ||
 			value.event === "focus") &&
 		isRecord(value.payload) &&
 		(value.runId === undefined || typeof value.runId === "string")

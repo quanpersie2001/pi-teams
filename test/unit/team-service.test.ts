@@ -32,6 +32,31 @@ describe("TeamService", () => {
 		expect(store.written).toHaveLength(1);
 	});
 
+	it("skips unchanged availability writes and retries a failed transition", () => {
+		const store = memoryStore();
+		const service = new TeamService({ sessionId: "availability", store, warn: () => {} });
+		service.sessionStart();
+		service.recordAssignment({ name: "worker", type: "general-purpose", runId: "run-1" });
+		service.setAvailability("worker", "available");
+		const baseline = store.written.length;
+		service.setAvailability("worker", "available");
+		expect(store.written).toHaveLength(baseline);
+		service.setAvailability("worker", "unavailable", "connection lost");
+		service.setAvailability("worker", "unavailable", "connection lost");
+		expect(store.written).toHaveLength(baseline + 1);
+
+		const write = store.writeRoster;
+		store.writeRoster = () => {
+			throw new Error("disk unavailable");
+		};
+		service.setAvailability("worker", "available");
+		expect(service.current?.members[0]?.availability).toBe("unavailable");
+		store.writeRoster = write;
+		service.setAvailability("worker", "available");
+		expect(store.written).toHaveLength(baseline + 2);
+		expect(service.current?.members[0]?.recoveryError).toBeUndefined();
+	});
+
 	it("does not restore persisted busy or idle members as live teammates", () => {
 		const store = memoryStore();
 		const original = new TeamService({ sessionId: "sess-a", store });

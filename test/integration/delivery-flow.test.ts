@@ -42,6 +42,7 @@ async function makeFixture(
 		backends: [backend],
 		cwd: "/tmp/project",
 		configCwd: "/tmp/project",
+		getSessionId: () => host.sessionView.sessionId ?? "session-a",
 		deliveryHost: createPiDeliveryHost(host.extensionApi, () => latestCtx),
 		deliveryOptions: { holdMs },
 		managerOverrides: {
@@ -49,7 +50,6 @@ async function makeFixture(
 				nextId += 1;
 				return `run-${nextId}`;
 			},
-			getSessionId: () => host.sessionView.sessionId ?? "session-a",
 		},
 	});
 	// Mirror pi/index.ts lifecycle forwarding onto pi.events channels.

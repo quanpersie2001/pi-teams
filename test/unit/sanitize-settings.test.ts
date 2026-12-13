@@ -37,6 +37,9 @@ describe("sanitizeSettings", () => {
 		).toEqual({
 			peers: { enabled: false, policy: "hold", scope: "project" },
 			tasks: { autoCascade: false, reminders: false, inlineRows: 2 },
+			limits: DEFAULT_SUBAGENTS_SETTINGS.limits,
+			cleanup: DEFAULT_SUBAGENTS_SETTINGS.cleanup,
+			tracing: DEFAULT_SUBAGENTS_SETTINGS.tracing,
 			maxConcurrent: 8,
 			defaultMaxTurns: 50,
 			graceTurns: 0,
@@ -122,6 +125,46 @@ describe("sanitizeSettings", () => {
 		expect(kept.defaultTimeout).toBe(600);
 		expect(kept.defaultIdleTimeout).toBe(45);
 		expect(sanitizeSettings({ defaultTimeout: 10_000_000 }).defaultTimeout).toBe(Math.floor(2147483647 / 1000));
+	});
+
+	it("defaults aggregate budgets off, private retention ephemeral and tracing opt-in", () => {
+		const settings = sanitizeSettings({});
+		expect(settings.limits).toEqual({ maxTokens: 0, maxCost: 0, maxWallSeconds: 0, maxRuns: 0, reservationRetries: 3 });
+		expect(settings.cleanup).toEqual({ debugRetentionSeconds: 0, maxDebugBytes: 32 * 1024 * 1024 });
+		expect(settings.tracing).toEqual({
+			enabled: false,
+			maxBytes: 1024 * 1024,
+			maxRecords: 4096,
+			retentionSeconds: 86_400,
+			maxProjectBytes: 16 * 1024 * 1024,
+		});
+	});
+
+	it("bounds nested resource, retention and tracing settings without estimating costs", () => {
+		const settings = sanitizeSettings({
+			limits: { maxTokens: 123, maxCost: 0.25, maxWallSeconds: 7.5, maxRuns: -1, reservationRetries: 99 },
+			cleanup: { debugRetentionSeconds: 1e9, maxDebugBytes: -5 },
+			tracing: { enabled: true, maxBytes: 1e9, maxRecords: 1e9, retentionSeconds: -1, maxProjectBytes: 1e9 },
+		});
+		expect(settings.limits).toEqual({
+			maxTokens: 123,
+			maxCost: 0.25,
+			maxWallSeconds: 0,
+			maxRuns: 0,
+			reservationRetries: 3,
+		});
+		expect(settings.cleanup).toEqual({ debugRetentionSeconds: 604_800, maxDebugBytes: 0 });
+		expect(settings.tracing).toEqual({
+			enabled: true,
+			maxBytes: 1024 * 1024,
+			maxRecords: 4096,
+			retentionSeconds: 0,
+			maxProjectBytes: 16 * 1024 * 1024,
+		});
+		expect(sanitizeSettings({ limits: { maxCost: NaN, reservationRetries: 0 } }).limits).toMatchObject({
+			maxCost: 0,
+			reservationRetries: 0,
+		});
 	});
 
 	it("drops unknown keys without pinning an incidental key count", () => {

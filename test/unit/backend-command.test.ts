@@ -65,11 +65,6 @@ function captureCommand(): {
 }
 
 describe("/teams-backend command", () => {
-	it("registers under its own name", () => {
-		const { pi } = captureCommand();
-		registerBackendCommand(pi as ExtensionAPI, { backend: stubBackend("auto") });
-	});
-
 	it("reports the current mode and auto-detection without arguments", async () => {
 		const { pi, handler } = captureCommand();
 		const backend = stubBackend("auto", "tmux");

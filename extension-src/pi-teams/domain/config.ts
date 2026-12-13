@@ -4,6 +4,12 @@
 // <project>/.pi/teams.json (project overrides), then sanitized before use.
 // Task automation toggles are nested under `tasks` and default off.
 
+import {
+	DEFAULT_CAUSAL_TRACE_MAX_BYTES_PER_SESSION,
+	DEFAULT_CAUSAL_TRACE_MAX_RECORDS_PER_SESSION,
+} from "./causal-trace.js";
+import { PROJECT_CLEANUP_DEFAULT_DEBUG_BYTES, PROJECT_CLEANUP_MAX_DEBUG_RETENTION_MS } from "./project-cleanup.js";
+import { DEFAULT_RESOURCE_BUDGET_LIMITS, type ResourceBudgetLimits } from "./resource-budget.js";
 import { MAX_BUDGET_SECONDS } from "./time-policy.js";
 
 export type TasksAutomationSettings = {
@@ -23,9 +29,22 @@ export const INLINE_TASK_ROW_CHOICES: readonly InlineTaskRows[] = [0, 2, 4, 6];
 export const DEFAULT_INLINE_TASK_ROWS: InlineTaskRows = 2;
 export type PeerSettings = { enabled: boolean; scope: "project" | "all"; policy: "hold" | "accept" | "refuse" };
 
+export type ResourceLimitSettings = ResourceBudgetLimits & { reservationRetries: number };
+export type CleanupSettings = { debugRetentionSeconds: number; maxDebugBytes: number };
+export type TracingSettings = {
+	enabled: boolean;
+	maxBytes: number;
+	maxRecords: number;
+	retentionSeconds: number;
+	maxProjectBytes: number;
+};
+
 export type SubagentsSettings = {
 	tasks: TasksAutomationSettings;
 	peers: PeerSettings;
+	limits: ResourceLimitSettings;
+	cleanup: CleanupSettings;
+	tracing: TracingSettings;
 	maxConcurrent: number;
 	defaultMaxTurns: number;
 	graceTurns: number;
@@ -51,6 +70,15 @@ export const MAX_MAX_CONCURRENT = 1024;
 export const DEFAULT_SUBAGENTS_SETTINGS: Readonly<SubagentsSettings> = {
 	tasks: { autoCascade: false, reminders: false, inlineRows: DEFAULT_INLINE_TASK_ROWS },
 	peers: { enabled: false, scope: "project", policy: "hold" },
+	limits: { ...DEFAULT_RESOURCE_BUDGET_LIMITS, reservationRetries: 3 },
+	cleanup: { debugRetentionSeconds: 0, maxDebugBytes: PROJECT_CLEANUP_DEFAULT_DEBUG_BYTES },
+	tracing: {
+		enabled: false,
+		maxBytes: DEFAULT_CAUSAL_TRACE_MAX_BYTES_PER_SESSION,
+		maxRecords: DEFAULT_CAUSAL_TRACE_MAX_RECORDS_PER_SESSION,
+		retentionSeconds: 86_400,
+		maxProjectBytes: 16 * 1024 * 1024,
+	},
 	maxConcurrent: 4,
 	defaultMaxTurns: 30,
 	graceTurns: 3,
@@ -138,7 +166,46 @@ export function sanitizeSettings(raw: unknown): SubagentsSettings {
 	const source = toRecord(raw);
 	const tasks = toRecord(source.tasks);
 	const peers = toRecord(source.peers);
+	const limits = toRecord(source.limits);
+	const cleanup = toRecord(source.cleanup);
+	const tracing = toRecord(source.tracing);
 	return {
+		limits: {
+			maxTokens: clampInt(limits.maxTokens, 0, 0, Number.MAX_SAFE_INTEGER),
+			maxCost:
+				typeof limits.maxCost === "number" && Number.isFinite(limits.maxCost)
+					? Math.max(0, Math.min(limits.maxCost, Number.MAX_SAFE_INTEGER))
+					: 0,
+			maxWallSeconds: budgetOrZero(limits.maxWallSeconds),
+			maxRuns: clampInt(limits.maxRuns, 0, 0, Number.MAX_SAFE_INTEGER),
+			reservationRetries: clampInt(limits.reservationRetries, 3, 0, 3),
+		},
+		cleanup: {
+			debugRetentionSeconds: clampInt(
+				cleanup.debugRetentionSeconds,
+				0,
+				0,
+				PROJECT_CLEANUP_MAX_DEBUG_RETENTION_MS / 1_000,
+			),
+			maxDebugBytes: clampInt(cleanup.maxDebugBytes, PROJECT_CLEANUP_DEFAULT_DEBUG_BYTES, 0, 256 * 1024 * 1024),
+		},
+		tracing: {
+			enabled: boolOr(tracing.enabled, false),
+			maxBytes: clampInt(
+				tracing.maxBytes,
+				DEFAULT_CAUSAL_TRACE_MAX_BYTES_PER_SESSION,
+				1,
+				DEFAULT_CAUSAL_TRACE_MAX_BYTES_PER_SESSION,
+			),
+			maxRecords: clampInt(
+				tracing.maxRecords,
+				DEFAULT_CAUSAL_TRACE_MAX_RECORDS_PER_SESSION,
+				1,
+				DEFAULT_CAUSAL_TRACE_MAX_RECORDS_PER_SESSION,
+			),
+			retentionSeconds: clampInt(tracing.retentionSeconds, 86_400, 0, PROJECT_CLEANUP_MAX_DEBUG_RETENTION_MS / 1_000),
+			maxProjectBytes: clampInt(tracing.maxProjectBytes, 16 * 1024 * 1024, 1, 16 * 1024 * 1024),
+		},
 		peers: {
 			enabled: boolOr(peers.enabled, DEFAULT_SUBAGENTS_SETTINGS.peers.enabled),
 			scope: peers.scope === "all" ? "all" : "project",

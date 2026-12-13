@@ -33,7 +33,13 @@ function board(team = "team", self = "lead") {
 		now: () => 42,
 	});
 }
-const resultObject = (result: { content: { text?: string }[] }) => JSON.parse(result.content[0]?.text ?? "null");
+const resultObject = (result: { content: readonly unknown[] }) => {
+	const item = result.content.find(
+		(part): part is { text: string } =>
+			typeof part === "object" && part !== null && "text" in part && typeof part.text === "string",
+	);
+	return JSON.parse(item?.text ?? "null");
+};
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("unified task board", () => {
@@ -54,7 +60,7 @@ describe("unified task board", () => {
 				references: [{ kind: "url", target: "https://example.test", note: "untrusted" }],
 			},
 		});
-		expect(JSON.parse(readFileSync(join(b.taskDir, `${t.id}.json`), "utf8")).schemaVersion).toBe(2);
+		expect(JSON.parse(readFileSync(join(b.taskDir, `${t.id}.json`), "utf8")).schemaVersion).toBe(3);
 		expect(b.get(t.id)).toMatchObject({
 			requirementRevision: 1,
 			spec: { acceptanceCriteria: ["test"], scope: { paths: ["src"], outOfScope: ["docs"] } },
@@ -147,6 +153,49 @@ describe("unified task board", () => {
 		b.update({ id: task.id, status: "completed", outcome: { summary: "Manually verified recovery" } });
 		expect(b.get(task.id)?.status).toBe("completed");
 	});
+	it("links corrective tool tasks without allowing budget reset or a model grant", async () => {
+		const taskBoard = board("work-unit-tools");
+		const tools = createTasksTools(() => taskBoard);
+		const create = tools.find((tool) => tool.name === "tasks_create");
+		const get = tools.find((tool) => tool.name === "tasks_get");
+		const update = tools.find((tool) => tool.name === "tasks_update");
+		if (!create || !get || !update) throw new Error("Missing task tools");
+		const original = taskBoard.create({ title: "Original" });
+		if (!original.code) throw new Error("Missing original task code");
+		const child = resultObject(
+			await create.execute(
+				"create",
+				{ title: "Renamed correction", continuationOf: original.code },
+				undefined,
+				undefined,
+				undefined as never,
+			),
+		);
+		expect(child.workUnitId).toBe(original.id);
+		for (let index = 1; index <= 3; index++) {
+			taskBoard.reserveExecution(child.id, `slot-${index}`, "lead", true, undefined, undefined, "membership-lead");
+			taskBoard.settleAttempt(child.id, `slot-${index}`, { status: "failed", settledAt: 42 });
+		}
+		const status = resultObject(await get.execute("get", { id: child.id }, undefined, undefined, undefined as never));
+		expect(status.workUnit).toMatchObject({ workUnitId: original.id, exhausted: true, remainingReservations: 0 });
+		expect(status.workUnit.approvalFingerprint).toBeUndefined();
+		taskBoard.update({ id: child.id, status: "pending" });
+		await update.execute(
+			"update",
+			{
+				id: child.id,
+				title: "Still same work",
+				workUnitId: child.id,
+				recoveryBudget: { initialReserved: false, correctiveReserved: 0, grants: [{}] },
+			} as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect(taskBoard.workUnitStatus(child.id)).toMatchObject({ workUnitId: original.id, exhausted: true });
+		expect(() => taskBoard.reserveExecution(child.id, "fourth", "lead", true)).toThrow(/exhausted/);
+		expect(tools.some((tool) => /grant|allowance|recovery-allow/.test(tool.name))).toBe(false);
+	});
 	it("exposes one unified tool vocabulary and binds tools to the current session", async () => {
 		const taskBoard = board("tools");
 		const tools = createTasksTools(() => taskBoard);
@@ -195,7 +244,7 @@ describe("unified task board", () => {
 });
 
 describe("task execution bridge", () => {
-	function harness(spawn: () => Promise<{ id: string }> = async () => ({ id: "run-1" })) {
+	function harness(spawn: (request: { prompt: string }) => Promise<{ id: string }> = async () => ({ id: "run-1" })) {
 		const listeners = new Set<(event: TestLifecycleEvent) => void>();
 		const manager = {
 			subscribe: (fn: (event: TestLifecycleEvent) => void) => {

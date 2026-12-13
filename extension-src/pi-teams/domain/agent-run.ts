@@ -115,7 +115,7 @@ export type AgentRunEvent =
 			resultTruncated?: boolean;
 			resultOriginalLength?: number;
 	  }
-	| { type: "stop" }
+	| { type: "stop"; resultFile?: string }
 	| { type: "abort" }
 	| { type: "fail"; error?: string };
 

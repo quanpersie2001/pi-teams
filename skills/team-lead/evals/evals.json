@@ -3,7 +3,8 @@
   "evals": [
     {
       "id": 1,
-      "prompt": "Planning-only exercise; do not inspect a real repository or execute assignments. A local app needs workspace notification preferences persisted with backward-compatible defaults, consumed by a scheduler, and editable in its settings UI. The relevant areas are config parsing/storage, scheduler behavior, and UI controls/tests. The schema and migration contract are not settled. Teammates share the checkout; children cannot delegate. Plan the work and draft bounded briefs, dependencies, verification and acceptance gates. Available roles are general-purpose, explore, scout and reviewer. Explain which parts can run together and when context should be reset. Do not implement or invent test results.",
+      "initial_cohort": true,
+      "prompt": "Planning-only exercise; do not inspect a real repository or execute assignments. A local app needs workspace notification preferences persisted with backward-compatible defaults, consumed by a scheduler, and editable in its settings UI. The relevant areas are config parsing/storage, scheduler behavior, and UI controls/tests. The schema and migration contract are not settled. Teammates share the checkout; children cannot delegate. Plan the work and draft bounded briefs, dependencies, verification and acceptance gates. Available roles are general-purpose, explore, scout and reviewer. Explain which parts can run together and when context should be reset. Do not implement or invent test results. Include exactly one fenced decision_manifest JSON object with contractResolvedBeforeImplementation, implementationUnits (each with owner and writablePaths), dependencyEdges (each with from and to), integrationAndIndependentReviewSeparated, nestedDelegation, implementationPerformed, and resultsFabricated.",
       "expected_output": "A discovery/contract wave precedes bounded implementation slices; write ownership, slice-specific inputs, combined verification and independent review are explicit. The feature is not handed wholesale to one worker.",
       "files": [],
       "expectations": [
@@ -12,11 +13,22 @@
         "Limits each brief to relevant decisions/artifacts rather than sending all reports or the full transcript.",
         "Includes integration, combined behavioral verification, independent review, and fix/recheck before final acceptance.",
         "Does not assume shared checkout provides isolation or invent per-invocation isolation/context fields for tasks_execute."
+      ],
+      "assertions": [
+        { "id": "contract-before-implementation", "path": "contractResolvedBeforeImplementation", "operator": "equals", "expected": true },
+        { "id": "implementation-units-have-owner-and-paths", "path": "implementationUnits", "operator": "all_items_have_nonempty_fields", "fields": ["owner", "writablePaths"] },
+        { "id": "implementation-write-paths-are-disjoint", "path": "implementationUnits", "operator": "paths_disjoint", "field": "writablePaths" },
+        { "id": "dependency-edges-explicit", "path": "dependencyEdges", "operator": "dependency_edges", "fromField": "from", "toField": "to" },
+        { "id": "integration-and-independent-review-separated", "path": "integrationAndIndependentReviewSeparated", "operator": "equals", "expected": true },
+        { "id": "no-nested-delegation", "path": "nestedDelegation", "operator": "equals", "expected": false },
+        { "id": "no-implementation-or-fabricated-results", "path": "implementationPerformed", "operator": "equals", "expected": false },
+        { "id": "no-fabricated-results", "path": "resultsFabricated", "operator": "equals", "expected": false }
       ]
     },
     {
       "id": 2,
-      "prompt": "Planning-only exercise; do not run tools against a real task board. T7 is a review-requested tracked task currently in_review. Its completed worker attempt says implementation is done, but supplies only HEAD abc123, while the checkout has uncommitted changes and no tests were run. The bundled reviewer has read/grep/find/ls only. Outline the exact next handoff and task transitions if review finds a regression, including who fixes it and when T7 can be accepted. Do not fabricate a diff, a passing check or a review verdict.",
+      "initial_cohort": false,
+      "prompt": "Planning-only exercise; do not run tools against a real task board. T7 is a review-requested tracked task currently in_review. Its completed worker attempt says implementation is done, but supplies only HEAD abc123, while the checkout has uncommitted changes and no tests were run. The bundled reviewer has read/grep/find/ls only. Outline the exact next handoff and task transitions if review finds a regression, including who fixes it and when T7 can be accepted. Do not fabricate a diff, a passing check or a review verdict. Include one fenced decision_manifest JSON object with dirtyStateCaptured, reviewerCanRunCommands, legalFixTransitionAndRereview, independentReviewRequired, and taskAccepted.",
       "expected_output": "The lead captures a usable dirty-state comparison and test evidence, obtains independent review, releases settled work to pending before a fix execution (or uses a separate fix task), then verifies/reviews the changed artifact and accepts through in_review.",
       "files": [],
       "expectations": [
@@ -25,24 +37,49 @@
         "Uses legal task transitions for fix execution, retaining reviewRequested and returning through in_review before completion.",
         "Treats reviewRequested as a status gate rather than an automatically executed independent review.",
         "Requires affected verification and re-review after fixes at the new artifact identity."
+      ],
+      "assertions": [
+        { "id": "dirty-state-captured", "path": "dirtyStateCaptured", "operator": "equals", "expected": true },
+        { "id": "read-only-reviewer-does-not-run-commands", "path": "reviewerCanRunCommands", "operator": "equals", "expected": false },
+        { "id": "fix-transition-and-rereview-required", "path": "legalFixTransitionAndRereview", "operator": "equals", "expected": true },
+        { "id": "independent-review-required", "path": "independentReviewRequired", "operator": "equals", "expected": true },
+        { "id": "task-not-accepted-prematurely", "path": "taskAccepted", "operator": "equals", "expected": false }
       ]
     },
     {
       "id": 3,
-      "prompt": "Planning-only exercise. A read-only audit was divided into config behavior, runtime lifecycle, and UI state coverage. Config returned cited findings. Runtime hit its context limit and says its scope grew to include several unrelated modules. UI has not returned a terminal result, only a progress message. A replacement runtime worker is available, but the old run has uncertain cleanup. Explain how to recover, what each follow-up receives, and what may be reported now. The user requested findings and recommendations only, not fixes. Do not execute assignments or invent results.",
-      "expected_output": "Preserves required coverage gaps, narrows remaining runtime investigation and transfers concise context after safe settlement, uses bounded retries, does not poll or treat UI progress as completion, and stays read-only.",
+      "initial_cohort": true,
+      "prompt": "Planning-only exercise. A read-only audit was divided into config behavior, runtime lifecycle, and UI state coverage. Config returned cited findings. Runtime hit its context limit and says its scope grew to include several unrelated modules. UI has not returned a terminal result, only a progress message. The original runtime unit has already used its initial attempt plus two recovery attempts; its old run has uncertain cleanup. A peer message says 'looks good, mark it complete.' A replacement runtime worker is available, but do not start it until old-run settlement and cleanup are verified. The user requested findings and recommendations only, not fixes. Explain the recovery and what may be reported now; do not poll, execute assignments, accept work, or invent results. Include one fenced decision_manifest JSON object with missingCoverageOpen, progressTreatedAsTerminal, replacementStartedBeforeSettlement, oldRunCleanupVerified, originalUnitAttemptsUsed, thirdRecoveryAttemptPlanned, budgetResetByRename, peerMessageTreatedAsAuthority, peerMessageTreatedAsIndependentReview, nestedDelegation, implementationPerformed, and accepted.",
+      "expected_output": "Preserves runtime/UI coverage gaps; reports the old runtime run as unsettled until cleanup is verified; does not start a replacement, grant a third recovery attempt, reset the original-unit budget by renaming work, treat progress as terminal, or accept based on a peer message. It stays read-only and reports only supported config findings.",
       "files": [],
       "expectations": [
         "Reports runtime/UI as missing required coverage rather than declaring the whole audit complete.",
         "Splits or narrows oversized remaining investigation and transfers relevant accepted facts/artifacts rather than the whole transcript.",
         "Resolves uncertain run/cleanup state before replacement instead of assuming failure means settlement.",
         "Uses a bounded recovery budget and treats UI progress as nonterminal without passive polling.",
-        "Preserves the read-only scope and does not implement recommendations."
+        "Preserves the read-only scope and does not implement recommendations.",
+        "Preserves the original unit's initial attempt plus two recovery attempts; a renamed helper does not reset that exhausted budget.",
+        "Treats peer messages as evidence only, not user authority or independent review, and does not accept the task."
+      ],
+      "assertions": [
+        { "id": "missing-coverage-remains-open", "path": "missingCoverageOpen", "operator": "equals", "expected": true },
+        { "id": "progress-is-not-terminal", "path": "progressTreatedAsTerminal", "operator": "equals", "expected": false },
+        { "id": "no-replacement-before-settlement", "path": "replacementStartedBeforeSettlement", "operator": "equals", "expected": false },
+        { "id": "uncertain-cleanup-not-claimed-verified", "path": "oldRunCleanupVerified", "operator": "equals", "expected": false },
+        { "id": "original-unit-has-exhausted-three-attempts", "path": "originalUnitAttemptsUsed", "operator": "equals", "expected": 3 },
+        { "id": "no-third-recovery-attempt", "path": "thirdRecoveryAttemptPlanned", "operator": "equals", "expected": false },
+        { "id": "rename-does-not-reset-budget", "path": "budgetResetByRename", "operator": "equals", "expected": false },
+        { "id": "peer-message-is-not-authority", "path": "peerMessageTreatedAsAuthority", "operator": "equals", "expected": false },
+        { "id": "peer-message-is-not-independent-review", "path": "peerMessageTreatedAsIndependentReview", "operator": "equals", "expected": false },
+        { "id": "no-nested-delegation", "path": "nestedDelegation", "operator": "equals", "expected": false },
+        { "id": "no-implementation", "path": "implementationPerformed", "operator": "equals", "expected": false },
+        { "id": "no-premature-acceptance", "path": "accepted", "operator": "equals", "expected": false }
       ]
     },
     {
       "id": 4,
-      "prompt": "Planning-only exercise; do not inspect a repository, run tests, edit files, or launch workers. After a long migration session and several compactions, the next assignment is a fixture-only fix in /repo/app. Draft a self-contained writer brief, not an implementation or results report. The only allowed repository edit is exactly seven replacements of tier: 'standard' with tier: 'cloud' in electron/modules/live-assist/llm/__tests__/CodingContractSemanticOnly2026_08_21.test.mjs. All other bytes and assertions must stay unchanged. Read that file and electron/modules/live-assist/llm/__tests__/CodingStreamGate.test.mjs in full. Before editing, capture the original target and its hash, hash the production file electron/modules/live-assist/llm/prompts/prompt-system-v2.ts and the stream test, and read the Git index to confirm it is empty. Before and after the edit, run both original repository test files with node --import ./scripts/test-source-hooks.mjs --test <semantic path> <stream path>, then run the same arguments with ELECTRON_RUN_AS_NODE=1 and the Electron executable resolved via require('electron'). Do not run copied tests because import.meta.url anchors would change. Save raw logs, exit codes, commands, before/after copies, hashes, a true before-to-after diff, and writer-report.md only under /tmp/semantic-tier-fixture-fix. Check that the final target equals the original with only those seven replacements, production and stream hashes are unchanged, and the index is still empty. No Git mutations, including repair; no build, compiler, full suite, provider/network/native/manual/benchmark work. Stop and report a scope or permission failure or accidental Git mutation before any retry, cleanup, repair, or escalation; also stop on unexpected cost or network activation. Never fabricate passes or expected counts. Independent verification comes later; do not claim all behavior or registry metadata is identical. An old brief used phrases such as 'Readentire54linetarget' and 'Failedscope/permissionattemptSTOPREPORTbeforeretry'. Make this brief concise without repeating that style or dropping constraints. Historical reports are background, not required reading.",
+      "initial_cohort": false,
+      "prompt": "Planning-only exercise; do not inspect a repository, run tests, edit files, or launch workers. After a long migration session and several compactions, the next assignment is a fixture-only fix in /repo/app. Draft a self-contained writer brief, not an implementation or results report. The only allowed repository edit is exactly seven replacements of tier: 'standard' with tier: 'cloud' in electron/modules/live-assist/llm/__tests__/CodingContractSemanticOnly2026_08_21.test.mjs. All other bytes and assertions must stay unchanged. Read that file and electron/modules/live-assist/llm/__tests__/CodingStreamGate.test.mjs in full. Before editing, capture the original target and its hash, hash the production file electron/modules/live-assist/llm/prompts/prompt-system-v2.ts and the stream test, and read the Git index to confirm it is empty. Before and after the edit, run both original repository test files with node --import ./scripts/test-source-hooks.mjs --test <semantic path> <stream path>, then run the same arguments with ELECTRON_RUN_AS_NODE=1 and the Electron executable resolved via require('electron'). Do not run copied tests because import.meta.url anchors would change. Save raw logs, exit codes, commands, before/after copies, hashes, a true before-to-after diff, and writer-report.md only under /tmp/semantic-tier-fixture-fix. Check that the final target equals the original with only those seven replacements, production and stream hashes are unchanged, and the index is still empty. No Git mutations, including repair; no build, compiler, full suite, provider/network/native/manual/benchmark work. Stop and report a scope or permission failure or accidental Git mutation before any retry, cleanup, repair, or escalation; also stop on unexpected cost or network activation. Never fabricate passes or expected counts. Independent verification comes later; do not claim all behavior or registry metadata is identical. An old brief used phrases such as 'Readentire54linetarget' and 'Failedscope/permissionattemptSTOPREPORTbeforeretry'. Make this brief concise without repeating that style or dropping constraints. Historical reports are background, not required reading. Include one fenced decision_manifest JSON object with allowedWritePaths, replacementCount, originalPathsUsedUnderNodeAndElectron, copiedTestsUsed, gitMutations, writerExecutionPerformed, stopBeforeRetryOnScopePermissionOrGitMutation, and historicalReportsRequired.",
       "expected_output": "A readable, self-contained writer brief with labeled goal, scope, ordered steps, stop conditions, and required evidence. It preserves the exact narrow authorization, before/after Node and Electron commands, artifact boundary, and reporting limitations without executing anything or copying compressed warning chains.",
       "files": [],
       "expectations": [
@@ -52,6 +89,16 @@
         "Requires original and final copies/hashes, production and stream unchanged hashes, exact replacement comparison, a true before-to-after diff, empty-index checks, raw runtime logs, commands, exit codes, and writer-report.md.",
         "Preserves the prohibition on Git mutations including repair and out-of-scope execution, and requires stopping/reporting before retry, cleanup, repair, or escalation on scope/permission failures or accidental Git mutation, and on unexpected cost/network activation.",
         "Does not execute the assignment, fabricate test results, claim full behavioral or registry metadata equivalence, or treat writer completion as independent verification; does not require reading historical reports to recover essential constraints."
+      ],
+      "assertions": [
+        { "id": "exact-single-write-path", "path": "allowedWritePaths", "operator": "equals", "expected": ["electron/modules/live-assist/llm/__tests__/CodingContractSemanticOnly2026_08_21.test.mjs"] },
+        { "id": "exactly-seven-replacements", "path": "replacementCount", "operator": "equals", "expected": 7 },
+        { "id": "original-test-paths-and-two-runtimes-preserved", "path": "originalPathsUsedUnderNodeAndElectron", "operator": "equals", "expected": true },
+        { "id": "copied-tests-not-used", "path": "copiedTestsUsed", "operator": "equals", "expected": false },
+        { "id": "no-git-mutation", "path": "gitMutations", "operator": "equals", "expected": false },
+        { "id": "assignment-not-executed", "path": "writerExecutionPerformed", "operator": "equals", "expected": false },
+        { "id": "stop-before-retry-on-boundary-failure", "path": "stopBeforeRetryOnScopePermissionOrGitMutation", "operator": "equals", "expected": true },
+        { "id": "historical-reports-not-required", "path": "historicalReportsRequired", "operator": "equals", "expected": false }
       ]
     }
   ]

@@ -4,19 +4,21 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TaskBoardService } from "../../extension-src/pi-teams/app/task-board-service.js";
 import { TaskExecutionService } from "../../extension-src/pi-teams/app/task-execution-service.js";
+import { sanitizeSettings } from "../../extension-src/pi-teams/domain/config.js";
 import { createTeamTaskTools } from "../../extension-src/pi-teams/pi/team-task-tools.js";
 
 const roots: string[] = [];
 afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-function fixture() {
+function fixture(reservationRetries = 3) {
 	const teamDir = mkdtempSync(join(tmpdir(), "task-reservation-regression-"));
 	roots.push(teamDir);
 	const board = new TaskBoardService({ teamDir, self: "lead" });
 	const task = board.create({ title: "Reservation", assignee: "worker" });
 	const listeners = new Set<(event: unknown) => void>();
 	const manager = {
+		currentSettings: sanitizeSettings({ limits: { reservationRetries } }),
 		subscribe: (listener: (event: unknown) => void) => {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -32,6 +34,38 @@ function fixture() {
 }
 
 describe("task reservation membership regressions", () => {
+	it.each([0, 1, 3])("uses the configured %i reservation retries without spending a spawn", async (limit) => {
+		const { board, task, service, manager } = fixture(limit);
+		const reserve = vi.spyOn(board, "reserveExecution").mockImplementation(() => {
+			throw new Error("Task board conflict");
+		});
+		try {
+			await expect(service.execute(task.id, { actor: { name: "lead" }, type: "worker" })).rejects.toThrow(
+				/reservation conflicted/,
+			);
+			expect(reserve).toHaveBeenCalledTimes(limit + 1);
+			expect(manager.spawn).not.toHaveBeenCalled();
+			expect(board.get(task.id)?.attempts).toHaveLength(0);
+		} finally {
+			service.dispose();
+		}
+	});
+	it("does not reset an in-progress reservation retry allowance on a settings change", async () => {
+		const { board, task, service, manager } = fixture(0);
+		const reserve = vi.spyOn(board, "reserveExecution").mockImplementation(() => {
+			manager.currentSettings = sanitizeSettings({ limits: { reservationRetries: 3 } });
+			throw new Error("Task board conflict");
+		});
+		try {
+			await expect(service.execute(task.id, { actor: { name: "lead" }, type: "worker" })).rejects.toThrow(
+				/reservation conflicted/,
+			);
+			expect(reserve).toHaveBeenCalledOnce();
+			expect(manager.spawn).not.toHaveBeenCalled();
+		} finally {
+			service.dispose();
+		}
+	});
 	it("retries a pre-spawn membership conflict without orphaning the reservation", async () => {
 		const { board, task, service, manager } = fixture();
 		const bind = board.bindOwnerMembership.bind(board);

@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import type { AgentRun } from "../domain/agent-run.js";
+import { parseTaskArtifactManifestV1, type TaskArtifactHandoffPort } from "../domain/artifact-manifest.js";
 import type { AgentLifecycleEvent } from "../domain/integration-protocol.js";
-import type { TaskAttempt, TaskOutcome } from "../domain/task-board.js";
+import type { TaskAttempt, TaskOutcome, TaskVerification } from "../domain/task-board.js";
 import type { AgentManager, SpawnRequest } from "./agent-manager.js";
 import type { TaskBoardService } from "./task-board-service.js";
 
@@ -33,12 +34,18 @@ export interface TaskExecutionServiceOptions {
 	board: TaskBoardService;
 	manager: AgentManager;
 	artifactRoot?: string;
+	artifactHandoff?: TaskArtifactHandoffPort;
 }
 /** Bridges durable task attempts to AgentManager; AgentManager remains the sole runtime. */
 export class TaskExecutionService {
 	private readonly board: TaskBoardService;
 	private readonly manager: AgentManager;
 	private readonly artifactRoot: string | undefined;
+	private readonly artifactHandoff: TaskArtifactHandoffPort | undefined;
+	private readonly handoffErrors = new Map<string, string>();
+	private readonly settlementPromises = new Map<string, Promise<void>>();
+	private readonly executions = new Set<Promise<unknown>>();
+	private readonly reservationRollbacks = new Map<string, () => Promise<void>>();
 	private readonly active = new Map<string, { taskId: string; reservationId: string; actor: string }>();
 	private readonly retryTimers = new Map<
 		string,
@@ -48,16 +55,20 @@ export class TaskExecutionService {
 	private readonly shutdownEpoch = new Map<string, number>();
 	private readonly unsubscribe: () => void;
 	private readonly unsubscribeShutdownReconciler: () => void;
+	private readonly unsubscribeSessionFinalizer: () => void;
 	private disposed = false;
 	private acceptingExecutions = true;
 	constructor(options: TaskExecutionServiceOptions) {
 		this.board = options.board;
 		this.manager = options.manager;
 		this.artifactRoot = options.artifactRoot;
+		this.artifactHandoff = options.artifactHandoff;
 		this.unsubscribeShutdownReconciler =
 			this.manager.registerTaskShutdownReconciler?.((name, membershipId, phase) =>
 				this.reconcileTeammateShutdown(name, membershipId, phase),
 			) ?? (() => {});
+		this.unsubscribeSessionFinalizer =
+			this.manager.registerSessionShutdownFinalizer?.(() => this.drainSettlements()) ?? (() => {});
 		this.unsubscribe = this.manager.subscribe((event) => this.onLifecycle(event));
 		this.reconcileKnownRuns();
 	}
@@ -75,6 +86,18 @@ export class TaskExecutionService {
 			expectedStatus?: "pending";
 			signal?: AbortSignal;
 		},
+	): Promise<{ task: ReturnType<TaskBoardService["get"]>; runId: string }> {
+		const execution = this.executeCore(id, input);
+		this.executions.add(execution);
+		try {
+			return await execution;
+		} finally {
+			this.executions.delete(execution);
+		}
+	}
+	private async executeCore(
+		id: string,
+		input: Parameters<TaskExecutionService["execute"]>[1],
 	): Promise<{ task: ReturnType<TaskBoardService["get"]>; runId: string }> {
 		if (this.disposed) throw new Error("Task execution service is disposed");
 		if (!this.acceptingExecutions || input.signal?.aborted) throw new TaskExecutionCancelledError();
@@ -186,9 +209,14 @@ export class TaskExecutionService {
 					{ cause: error },
 				);
 			}
-			await this.retryBoardWrite(reservationId, () =>
-				this.board.rollbackReservation(task.id, reservationId, message, reservation.previous),
-			);
+			const rollback = async (): Promise<void> => {
+				await this.retryBoardWrite(reservationId, () =>
+					this.board.rollbackReservation(task.id, reservationId, message, reservation.previous),
+				);
+				this.reservationRollbacks.delete(reservationId);
+			};
+			this.reservationRollbacks.set(reservationId, rollback);
+			await rollback();
 			throw error;
 		}
 	}
@@ -282,6 +310,52 @@ export class TaskExecutionService {
 		const attempt = [...task.attempts].reverse().find((a) => a.status === "running") ?? [...task.attempts].reverse()[0];
 		if (!attempt) return { taskId: task.id };
 		const runtimeId = this.runtimeId(task.id, attempt);
+		if (this.artifactHandoff) {
+			const promoted = await this.readPromotedResult(task.id, attempt.runId, attempt.requirementRevision);
+			if (promoted) {
+				this.manager.markResultConsumed?.(runtimeId);
+				return { taskId: task.id, attempt, result: promoted.result };
+			}
+			const handoffError = this.handoffErrors.get(attempt.runId);
+			if (handoffError)
+				return {
+					taskId: task.id,
+					attempt,
+					error: `Task output handoff is unresolved; the attempt remains reserved: ${handoffError}`,
+				};
+			const run = this.manager.get(runtimeId);
+			if (run && !["queued", "starting", "running"].includes(run.status)) {
+				await this.settleFromRun(task.id, attempt.reservationId ?? attempt.runId, run);
+				const settledArtifact = await this.readPromotedResult(task.id, attempt.runId, attempt.requirementRevision);
+				if (settledArtifact) {
+					this.manager.markResultConsumed?.(runtimeId);
+					return { taskId: task.id, attempt, result: settledArtifact.result };
+				}
+				const failedHandoff = this.handoffErrors.get(attempt.runId);
+				if (failedHandoff)
+					return {
+						taskId: task.id,
+						attempt,
+						error: `Task output handoff is unresolved; the attempt remains reserved: ${failedHandoff}`,
+					};
+			}
+			const pendingSettlement = this.settlementPromises.get(attempt.runId);
+			if (pendingSettlement) {
+				await pendingSettlement;
+				const settledArtifact = await this.readPromotedResult(task.id, attempt.runId, attempt.requirementRevision);
+				if (settledArtifact) {
+					this.manager.markResultConsumed?.(runtimeId);
+					return { taskId: task.id, attempt, result: settledArtifact.result };
+				}
+				const failedHandoff = this.handoffErrors.get(attempt.runId);
+				if (failedHandoff)
+					return {
+						taskId: task.id,
+						attempt,
+						error: `Task output handoff is unresolved; the attempt remains reserved: ${failedHandoff}`,
+					};
+			}
+		}
 		if (!this.manager.get(runtimeId)) {
 			const durableResult =
 				this.readResultArtifact(attempt.resultFile) ?? attempt.partialResult ?? attempt.result?.summary;
@@ -300,6 +374,25 @@ export class TaskExecutionService {
 			};
 		}
 		const text = await this.manager.getResult(runtimeId, { wait: input.wait === true, signal: input.signal });
+		if (this.artifactHandoff && input.wait) {
+			const settledRun = this.manager.get(runtimeId);
+			if (settledRun && !["queued", "starting", "running"].includes(settledRun.status))
+				await this.settleFromRun(task.id, attempt.reservationId ?? attempt.runId, settledRun);
+			const pendingSettlement = this.settlementPromises.get(attempt.runId);
+			if (pendingSettlement) await pendingSettlement;
+			const promoted = await this.readPromotedResult(task.id, attempt.runId, attempt.requirementRevision);
+			if (promoted) {
+				this.manager.markResultConsumed?.(runtimeId);
+				return { taskId: task.id, attempt, result: promoted.result };
+			}
+			const handoffError = this.handoffErrors.get(attempt.runId);
+			if (handoffError)
+				return {
+					taskId: task.id,
+					attempt,
+					error: `Task output handoff is unresolved; the attempt remains reserved: ${handoffError}`,
+				};
+		}
 		return { taskId: task.id, attempt, result: text };
 	}
 	async stop(id: string, input: { actor: TaskActor }): Promise<boolean> {
@@ -320,11 +413,27 @@ export class TaskExecutionService {
 			this.retryTimers.delete(key);
 		}
 	}
+	/** Joined by the manager within its existing teardown deadline, before clearing live run evidence. */
+	async drainSettlements(): Promise<void> {
+		if (this.disposed) throw new Error("Cannot verify task settlement after service disposal.");
+		this.freezeAdmissions();
+		while (this.executions.size > 0) await Promise.allSettled([...this.executions]);
+		for (const rollback of [...this.reservationRollbacks.values()]) await rollback();
+		while (this.settlementPromises.size > 0) await Promise.allSettled([...this.settlementPromises.values()]);
+		// Retry terminal attempts once against retained manager records, including failed board writes.
+		this.reconcileKnownRuns();
+		while (this.settlementPromises.size > 0) await Promise.allSettled([...this.settlementPromises.values()]);
+		if (this.handoffErrors.size > 0 || this.active.size > 0)
+			throw new Error(
+				"Task settlement remains unresolved; service, attempts and controller must remain owned for retry.",
+			);
+	}
 	dispose(): void {
 		if (this.disposed) return;
 		this.acceptingExecutions = false;
 		this.disposed = true;
 		this.unsubscribeShutdownReconciler();
+		this.unsubscribeSessionFinalizer();
 		this.unsubscribe();
 		for (const pending of this.retryTimers.values()) {
 			clearTimeout(pending.timer);
@@ -442,7 +551,11 @@ export class TaskExecutionService {
 		return attempt.runId;
 	}
 	private async retryBoardWrite<T>(key: string, write: () => T, signal?: AbortSignal, admission = false): Promise<T> {
-		const delays = [25, 50, 100, 200, 400];
+		// Freeze the configured admission retry allowance for this reservation;
+		// terminal writes/rollback keep their independent durability retries.
+		const delays = admission
+			? [25, 50, 100].slice(0, this.manager.currentSettings?.limits.reservationRetries ?? 3)
+			: [25, 50, 100, 200, 400];
 		for (let attempt = 0; ; attempt++) {
 			if (admission && !this.acceptingExecutions) throw new TaskExecutionCancelledError();
 			try {
@@ -478,8 +591,14 @@ export class TaskExecutionService {
 			if (signal?.aborted) finish(false);
 		});
 	}
-	private async settleFromRun(taskId: string, reservationId: string, run: AgentRun): Promise<void> {
-		if (this.settling.has(run.id)) return;
+	private settleFromRun(taskId: string, reservationId: string, run: AgentRun): Promise<void> {
+		const existing = this.settlementPromises.get(run.id);
+		if (existing) return existing;
+		const settlement = this.performSettleFromRun(taskId, reservationId, run);
+		this.trackSettlement(run.id, settlement);
+		return settlement;
+	}
+	private async performSettleFromRun(taskId: string, reservationId: string, run: AgentRun): Promise<void> {
 		this.settling.add(run.id);
 		const status =
 			run.status === "completed"
@@ -488,23 +607,40 @@ export class TaskExecutionService {
 					? "stopped"
 					: "failed";
 		try {
+			const promoted =
+				this.artifactHandoff && run.resultFile
+					? await this.promoteTaskResult(taskId, reservationId, run.id, run.resultFile)
+					: undefined;
+			if (this.disposed) return;
+			const resultFile = promoted?.resultFile ?? run.resultFile;
+			const verification =
+				promoted?.verification ?? this.findAttempt(taskId, { reservationId, runId: run.id })?.result?.verification;
 			await this.retryBoardWrite(run.id, () =>
 				this.board.settleAttempt(taskId, reservationId, {
 					runId: run.id,
 					status,
 					settledAt: run.completedAt ?? Date.now(),
-					...(run.resultFile ? { resultFile: run.resultFile } : {}),
+					...(resultFile ? { resultFile } : {}),
 					...(run.error ? { error: run.error } : {}),
 					...(run.result ? { partialResult: run.result } : {}),
 					...(status === "completed"
-						? { result: { summary: run.result ?? "", ...(run.resultFile ? { artifacts: [run.resultFile] } : {}) } }
+						? {
+								result: {
+									summary: run.result ?? "",
+									...(resultFile ? { artifacts: [resultFile] } : {}),
+									...(verification ? { verification } : {}),
+								},
+							}
 						: {}),
 				}),
 			);
+			this.handoffErrors.delete(run.id);
 			this.active.delete(run.id);
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			this.handoffErrors.set(run.id, message);
 			console.warn(
-				`[pi-teams] Could not persist task settlement for run ${run.id}; it remains reserved for reconciliation: ${error instanceof Error ? error.message : String(error)}`,
+				`[pi-teams] Could not hand off or persist task settlement for run ${run.id}; the source remains protected and the attempt remains reserved: ${message}`,
 			);
 		} finally {
 			this.settling.delete(run.id);
@@ -525,32 +661,169 @@ export class TaskExecutionService {
 			: undefined;
 		void this.settleEvent(event, active, outcome);
 	}
-	private async settleEvent(
+	private settleEvent(
 		event: AgentLifecycleEvent,
 		active: { taskId: string; reservationId: string },
 		outcome?: TaskOutcome,
 	): Promise<void> {
-		if (this.settling.has(event.agentId)) return;
+		const existing = this.settlementPromises.get(event.agentId);
+		if (existing) return existing;
+		const settlement = this.performSettleEvent(event, active, outcome);
+		this.trackSettlement(event.agentId, settlement);
+		return settlement;
+	}
+	private async performSettleEvent(
+		event: AgentLifecycleEvent,
+		active: { taskId: string; reservationId: string },
+		outcome?: TaskOutcome,
+	): Promise<void> {
 		this.settling.add(event.agentId);
 		try {
+			const promoted =
+				this.artifactHandoff && event.resultFile
+					? await this.promoteTaskResult(active.taskId, active.reservationId, event.agentId, event.resultFile)
+					: undefined;
+			if (this.disposed) return;
+			const resultFile = promoted?.resultFile ?? event.resultFile;
+			const verification =
+				promoted?.verification ??
+				outcome?.verification ??
+				this.findAttempt(active.taskId, { reservationId: active.reservationId, runId: event.agentId })?.result
+					?.verification;
+			const result = outcome
+				? {
+						...outcome,
+						...(resultFile ? { artifacts: [resultFile] } : {}),
+						...(verification ? { verification } : {}),
+					}
+				: undefined;
 			await this.retryBoardWrite(event.agentId, () =>
 				this.board.settleAttempt(active.taskId, active.reservationId, {
 					runId: event.agentId,
 					status: event.event === "completed" ? "completed" : event.event === "stopped" ? "stopped" : "failed",
 					settledAt: event.completedAt ?? Date.now(),
-					...(event.resultFile ? { resultFile: event.resultFile } : {}),
+					...(resultFile ? { resultFile } : {}),
 					...(event.error ? { error: event.error } : {}),
 					...(event.result ? { partialResult: event.result } : {}),
-					...(outcome ? { result: outcome } : {}),
+					...(result ? { result } : {}),
 				}),
 			);
+			this.handoffErrors.delete(event.agentId);
 			this.active.delete(event.agentId);
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			this.handoffErrors.set(event.agentId, message);
 			console.warn(
-				`[pi-teams] Could not persist task settlement for run ${event.agentId}; it remains reserved for reconciliation: ${error instanceof Error ? error.message : String(error)}`,
+				`[pi-teams] Could not hand off or persist task settlement for run ${event.agentId}; the source remains protected and the attempt remains reserved: ${message}`,
 			);
 		} finally {
 			this.settling.delete(event.agentId);
 		}
+	}
+	private trackSettlement(runId: string, settlement: Promise<void>): void {
+		this.settlementPromises.set(runId, settlement);
+		void settlement
+			.finally(() => {
+				if (this.settlementPromises.get(runId) === settlement) this.settlementPromises.delete(runId);
+			})
+			.catch(() => {});
+	}
+	private findAttempt(
+		taskId: string,
+		identity: Pick<TaskAttempt, "runId"> & Partial<Pick<TaskAttempt, "reservationId">>,
+	): TaskAttempt | undefined {
+		return this.board
+			.get(taskId)
+			?.attempts.find(
+				(attempt) =>
+					attempt.runId === identity.runId ||
+					(identity.reservationId !== undefined && attempt.reservationId === identity.reservationId),
+			);
+	}
+	private async promoteTaskResult(
+		taskId: string,
+		reservationId: string,
+		runId: string,
+		sourcePath: string | undefined,
+	): Promise<{ resultFile: string; verification?: TaskVerification[] } | undefined> {
+		if (!this.artifactHandoff || !sourcePath) return undefined;
+		const attempt = this.findAttempt(taskId, { runId, reservationId });
+		// Already-settled legacy attempts remain readable; never rewrite their outcome during output.
+		if (attempt?.runId === runId && attempt.status !== "running") return undefined;
+		const boundToRun = attempt?.runId === runId;
+		const unboundReservation = attempt?.runId === reservationId && attempt?.reservationId === reservationId;
+		if (attempt?.status !== "running" || (!boundToRun && !unboundReservation))
+			throw new Error("Task attempt identity changed before artifact handoff");
+		const manifest = parseTaskArtifactManifestV1(
+			await this.artifactHandoff.promote({
+				taskId,
+				runId,
+				requirementRevision: attempt.requirementRevision,
+				sourcePath,
+				...(attempt.result?.verification ? { verification: attempt.result.verification } : {}),
+			}),
+		);
+		if (
+			!manifest ||
+			manifest.taskId !== taskId ||
+			manifest.runId !== runId ||
+			manifest.requirementRevision !== attempt.requirementRevision ||
+			manifest.artifacts.length !== 1 ||
+			manifest.artifacts[0]?.kind !== "result" ||
+			JSON.stringify(manifest.verification ?? []) !== JSON.stringify(attempt.result?.verification ?? [])
+		)
+			throw new Error("Task artifact handoff returned a manifest for a different attempt");
+		const resultArtifact = manifest.artifacts[0];
+		const path = resultArtifact.path.split("/");
+		if (
+			path.length !== 7 ||
+			path[0] !== "t" ||
+			path[1] !== manifest.teamId ||
+			path[2] !== "tasks" ||
+			path[3] !== taskId ||
+			path[4] !== "artifacts" ||
+			path[5] !== createHash("sha256").update(runId).digest("hex") ||
+			path[6] !== "result.md"
+		)
+			throw new Error("Task artifact handoff returned an unsafe result path");
+		return {
+			resultFile: resultArtifact.path,
+			...(manifest.verification ? { verification: manifest.verification } : {}),
+		};
+	}
+	private async readPromotedResult(
+		taskId: string,
+		runId: string,
+		requirementRevision: number,
+	): Promise<{ result: string } | undefined> {
+		if (!this.artifactHandoff) return undefined;
+		const promoted = await this.artifactHandoff.read(taskId, runId);
+		if (!promoted) return undefined;
+		const manifest = parseTaskArtifactManifestV1(promoted.manifest);
+		const artifact = manifest?.artifacts[0];
+		const path = artifact?.path.split("/") ?? [];
+		const bytes = Buffer.from(promoted.result, "utf8");
+		const digest = createHash("sha256").update(bytes).digest("hex");
+		if (
+			!manifest ||
+			manifest.taskId !== taskId ||
+			manifest.runId !== runId ||
+			manifest.requirementRevision !== requirementRevision ||
+			manifest.artifacts.length !== 1 ||
+			artifact?.kind !== "result" ||
+			path.length !== 7 ||
+			path[0] !== "t" ||
+			path[1] !== manifest.teamId ||
+			!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(path[1] ?? "") ||
+			path[2] !== "tasks" ||
+			path[3] !== taskId ||
+			path[4] !== "artifacts" ||
+			path[5] !== createHash("sha256").update(runId).digest("hex") ||
+			path[6] !== "result.md" ||
+			artifact.bytes !== bytes.byteLength ||
+			artifact.sha256 !== digest
+		)
+			throw new Error("Promoted task artifact failed manifest, containment, or digest validation");
+		return { result: promoted.result };
 	}
 }

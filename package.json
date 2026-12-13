@@ -23,20 +23,22 @@
 	"pi": {
 		"image": "https://raw.githubusercontent.com/quanpersie2001/pi-teams/main/assets/preview.png",
 		"extensions": [
-			"./extension-src/pi-teams/pi/index.ts"
+			"./extension-src/pi-teams/pi/entry.ts"
 		],
 		"skills": [
 			"./skills"
 		]
 	},
 	"files": [
-		"dist",
+		"dist/extensions/pi-teams.cjs",
+		"dist/extensions/*.js",
 		"docs",
 		"!docs/porting-edxeth-prompt.md",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE",
-		"extension-src",
+		"extension-src/pi-teams/pi/entry.ts",
+		"extension-src/pi-teams/pi/*.ps1",
 		"skills"
 	],
 	"scripts": {
@@ -47,11 +49,12 @@
 		"test": "npm run build && vitest run",
 		"test:watch": "npm run build && vitest",
 		"build": "tsup",
-		"package:smoke": "node --input-type=module -e \"await import('./dist/extensions/pi-teams.js'); await import('./dist/extensions/child-bridge.js'); await import('./dist/extensions/terminal-client.js'); const { access } = await import('node:fs/promises'); await access('./dist/extensions/headless-child.js'); console.log('package smoke: parent, bridge and terminal client load; execution entry packaged');\"",
-		"dev": "tsup --watch",
+		"package:smoke": "node scripts/package-smoke.mjs",
+		"dev": "tsup --watch extension-src/pi-teams",
 		"dev:pi": "node ./node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js -ne -e .",
 		"smoke:live": "node ./node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js -ne -e . -p \"Reply with exactly: OK\"",
-		"check": "npm run typecheck && npm run lint && npm run depcruise && npm run test && npm run package:smoke"
+		"check": "npm run typecheck && npm run lint && npm run depcruise && npm run test && npm run package:smoke",
+		"prepack": "npm run build"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-agent-core": "*",

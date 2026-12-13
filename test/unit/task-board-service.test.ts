@@ -1,12 +1,26 @@
 // Durable board behavior and native tool surfaces (ADR 0007 §4).
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { TaskBoardService } from "../../extension-src/pi-teams/app/task-board-service.js";
-import { parseBoardTask } from "../../extension-src/pi-teams/domain/task-board.js";
+import { basename, dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	type TaskBoardPublicationPort,
+	TaskBoardService,
+	type TaskBoardServiceOptions,
+} from "../../extension-src/pi-teams/app/task-board-service.js";
+import { type BoardTask, parseBoardTask } from "../../extension-src/pi-teams/domain/task-board.js";
 import { createTeamTaskTools } from "../../extension-src/pi-teams/pi/team-task-tools.js";
+
+const readCounter = vi.hoisted(() => ({ paths: [] as string[] }));
+vi.mock("node:fs", async (importOriginal) => {
+	const original = await importOriginal<typeof import("node:fs")>();
+	const readFileSync = ((...args: Parameters<typeof original.readFileSync>) => {
+		readCounter.paths.push(String(args[0]));
+		return original.readFileSync(...args);
+	}) as typeof original.readFileSync;
+	return { ...original, readFileSync };
+});
 
 let root: string | undefined;
 afterEach(() => {
@@ -24,6 +38,17 @@ function board(team: string, self: string) {
 }
 
 describe("TaskBoardService", () => {
+	it("verifies actual captured publication identity, not callback presence or a replacement receiver", () => {
+		root = mkdtempSync(join(tmpdir(), "board-publication-identity-"));
+		const publication: TaskBoardPublicationPort = { transact: (operation) => operation(), assertTask: () => {} };
+		const guarded = new TaskBoardService({ teamDir: join(root, "guarded"), self: "lead", publication });
+		expect(() => guarded.assertPublicationInstalled(publication)).not.toThrow();
+		expect(() => guarded.assertPublicationInstalled({ ...publication })).toThrow();
+		expect(() => board("unfenced", "lead").assertPublicationInstalled(publication)).toThrow();
+		publication.assertTask = () => {};
+		expect(() => guarded.assertPublicationInstalled(publication)).toThrow();
+	});
+
 	it("persists owner-only task files and makes dependency blockers disappear on completion", () => {
 		root = mkdtempSync(join(tmpdir(), "task-board-"));
 		const lead = board("team-a", "lead");
@@ -165,6 +190,45 @@ describe("TaskBoardService", () => {
 		expect(() => lead.cancel({ id: blocker.id })).toThrow(/dependency of/);
 	});
 
+	it("reads each dependency once per list/get operation on a 100-task chain", () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-snapshot-"));
+		const lead = board("snapshot", "lead");
+		for (let index = 1; index <= 100; index++) {
+			const id = `task-${index}`;
+			writeFileSync(
+				join(lead.taskDir, `${id}.json`),
+				JSON.stringify({
+					schemaVersion: 2,
+					id,
+					code: `T${index}`,
+					title: `Task ${index}`,
+					status: "pending",
+					dependencies: index === 1 ? [] : [`task-${index - 1}`],
+					requirementRevision: 1,
+					spec: {},
+					context: {},
+					attempts: [],
+					createdAt: index,
+					updatedAt: index,
+				}),
+			);
+		}
+
+		const boardReads = () =>
+			readCounter.paths.filter((file) => dirname(file) === lead.taskDir && basename(file).endsWith(".json")).length;
+		try {
+			readCounter.paths.length = 0;
+			expect(lead.list()).toHaveLength(100);
+			expect(boardReads()).toBe(100);
+
+			readCounter.paths.length = 0;
+			expect(lead.get("T100")).toMatchObject({ code: "T100", blockedBy: ["T99"] });
+			expect(boardReads()).toBe(100);
+		} finally {
+			readCounter.paths.length = 0;
+		}
+	});
+
 	it("keeps legacy codeless task files addressable by UUID", () => {
 		root = mkdtempSync(join(tmpdir(), "task-board-"));
 		const lead = board("legacy-team", "lead");
@@ -247,5 +311,230 @@ describe("TaskBoardService", () => {
 		lead.settleAttempt(task.id, "reservation-3", { status: "completed", settledAt: 42 });
 		lead.update({ id: task.id, status: "completed" });
 		expect(lead.get(task.id)?.ownerReservationId).toBeUndefined();
+	});
+
+	it("holds publication before board.lock and through each data commit", () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-publication-order-"));
+		const events: string[] = [];
+		let insideGate = false;
+		let boardService!: TaskBoardService;
+		let lastAsserted: { id: string; title: string } | undefined;
+		const publication: TaskBoardPublicationPort = {
+			transact<T>(operation: () => T): T {
+				expect(insideGate).toBe(false);
+				expect(existsSync(join(boardService.taskDir, "board.lock"))).toBe(false);
+				insideGate = true;
+				events.push("gate-enter");
+				try {
+					const result = operation();
+					events.push("data-committed");
+					if (!lastAsserted) throw new Error("Expected a task assertion before commit");
+					expect(JSON.parse(readFileSync(join(boardService.taskDir, `${lastAsserted.id}.json`), "utf8"))).toMatchObject(
+						{ title: lastAsserted.title },
+					);
+					return result;
+				} finally {
+					insideGate = false;
+					events.push("gate-exit");
+				}
+			},
+			assertTask(task: Readonly<BoardTask>): void {
+				expect(insideGate).toBe(true);
+				expect(existsSync(join(boardService.taskDir, "board.lock"))).toBe(true);
+				lastAsserted = { id: task.id, title: task.title };
+				events.push(`assert:${task.title}`);
+				(task as BoardTask).title = "validator-local mutation";
+			},
+		};
+		boardService = new TaskBoardService({ teamDir: join(root, "team"), self: "lead", publication });
+
+		const task = boardService.create({ title: "Created under both gates" });
+		expect(events).toEqual(["gate-enter", "assert:Created under both gates", "data-committed", "gate-exit"]);
+		expect(readFileSync(join(boardService.taskDir, `${task.id}.json`), "utf8")).toContain("Created under both gates");
+
+		events.length = 0;
+		boardService.update({ id: task.id, title: "Updated under both gates" });
+		expect(events).toEqual(["gate-enter", "assert:Updated under both gates", "data-committed", "gate-exit"]);
+	});
+
+	it("validates linked root-first reservation writes inside both gates and never refunds a consumed slot", () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-publication-linked-"));
+		let insideGate = false;
+		let boardService!: TaskBoardService;
+		let refusedTaskId: string | undefined;
+		const assertedIds: string[] = [];
+		const publication: TaskBoardPublicationPort = {
+			transact<T>(operation: () => T): T {
+				insideGate = true;
+				try {
+					return operation();
+				} finally {
+					insideGate = false;
+				}
+			},
+			assertTask(task: Readonly<BoardTask>): void {
+				expect(insideGate).toBe(true);
+				expect(existsSync(join(boardService.taskDir, "board.lock"))).toBe(true);
+				assertedIds.push(task.id);
+				if (task.id === refusedTaskId && task.attempts.some((attempt) => attempt.status === "running"))
+					throw new Error("refused linked child write");
+			},
+		};
+		boardService = new TaskBoardService({ teamDir: join(root, "team"), self: "lead", publication });
+		const original = boardService.create({ title: "Original" });
+		const linked = boardService.create({ title: "Linked", continuationOf: original.id });
+
+		assertedIds.length = 0;
+		boardService.reserveExecution(linked.id, "linked-initial", "lead", true, undefined, undefined, "lead-member");
+		expect(assertedIds).toEqual([original.id, linked.id]);
+		boardService.settleAttempt(linked.id, "linked-initial", { status: "failed", settledAt: 42 });
+		boardService.update({ id: linked.id, status: "pending" });
+
+		const childBefore = readFileSync(join(boardService.taskDir, `${linked.id}.json`), "utf8");
+		assertedIds.length = 0;
+		refusedTaskId = linked.id;
+		expect(() =>
+			boardService.reserveExecution(linked.id, "linked-corrective", "lead", true, undefined, undefined, "lead-member"),
+		).toThrow("refused linked child write");
+		expect(assertedIds).toEqual([original.id, linked.id]);
+		expect(readFileSync(join(boardService.taskDir, `${linked.id}.json`), "utf8")).toBe(childBefore);
+		expect(
+			JSON.parse(readFileSync(join(boardService.taskDir, `${original.id}.json`), "utf8")).recoveryBudget,
+		).toMatchObject({ initialReserved: true, correctiveReserved: 1 });
+	});
+
+	it("leaves task content unchanged when create or update publication is refused", () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-publication-refusal-"));
+		let refuse = false;
+		const publication: TaskBoardPublicationPort = {
+			transact<T>(operation: () => T): T {
+				return operation();
+			},
+			assertTask(task: Readonly<BoardTask>): void {
+				if (refuse && task.title.includes("refused")) throw new Error("private reference refused");
+			},
+		};
+		const boardService = new TaskBoardService({ teamDir: join(root, "team"), self: "lead", publication });
+		const task = boardService.create({ title: "Stable content" });
+		const file = join(boardService.taskDir, `${task.id}.json`);
+		const before = readFileSync(file, "utf8");
+		refuse = true;
+		expect(() => boardService.create({ title: "create refused" })).toThrow("private reference refused");
+		expect(() => boardService.update({ id: task.id, title: "update refused" })).toThrow("private reference refused");
+		expect(readFileSync(file, "utf8")).toBe(before);
+		expect(boardService.list()).toHaveLength(1);
+	});
+
+	it("keeps the original publication function identities and receiver after options mutation", () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-publication-capture-"));
+		const original = {
+			calls: [] as string[],
+			transact<T>(this: { calls: string[]; label: string }, operation: () => T): T {
+				this.calls.push(this.label);
+				return operation();
+			},
+			assertTask(this: { calls: string[]; label: string }, _task: Readonly<BoardTask>): void {
+				this.calls.push(this.label);
+			},
+			label: "original",
+		};
+		const replacement = {
+			calls: 0,
+			transact<T>(operation: () => T): T {
+				this.calls++;
+				return operation();
+			},
+			assertTask(): void {
+				this.calls++;
+			},
+		};
+		const options: TaskBoardServiceOptions = { teamDir: join(root, "team"), self: "lead", publication: original };
+		const boardService = new TaskBoardService(options);
+		original.transact = replacement.transact.bind(replacement) as typeof original.transact;
+		original.assertTask = replacement.assertTask.bind(replacement) as typeof original.assertTask;
+		options.publication = replacement as unknown as TaskBoardPublicationPort;
+
+		boardService.create({ title: "Captured original" });
+		expect(original.calls).toEqual(["original", "original"]);
+		expect(replacement.calls).toBe(0);
+	});
+
+	it("rejects misconfigured, asynchronous, deferred, and replayed publication operations", () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-publication-invalid-"));
+		const teamDir = join(root, "misconfigured");
+		const missingAssertion = {
+			transact<T>(operation: () => T): T {
+				return operation();
+			},
+		};
+		expect(() => new TaskBoardService({ teamDir, self: "lead", publication: missingAssertion as never })).toThrow(
+			/callable transact and assertTask/,
+		);
+		expect(existsSync(join(teamDir, "tasks"))).toBe(false);
+
+		const asyncTeamDir = join(root, "async");
+		const asynchronous = {
+			async transact<T>(operation: () => T): Promise<T> {
+				return operation();
+			},
+			assertTask(): void {},
+		};
+		expect(
+			() => new TaskBoardService({ teamDir: asyncTeamDir, self: "lead", publication: asynchronous as never }),
+		).toThrow(/must be synchronous/);
+		expect(existsSync(join(asyncTeamDir, "tasks"))).toBe(false);
+
+		let deferred: (() => unknown) | undefined;
+		const deferredPort: TaskBoardPublicationPort = {
+			transact<T>(operation: () => T): T {
+				deferred = operation;
+				return undefined as T;
+			},
+			assertTask(): void {},
+		};
+		const deferredBoard = new TaskBoardService({
+			teamDir: join(root, "deferred"),
+			self: "lead",
+			publication: deferredPort,
+		});
+		expect(() => deferredBoard.create({ title: "Must not run later" })).toThrow(/invoke its operation synchronously/);
+		expect(() => deferred?.()).toThrow(/closed or already invoked/);
+		expect(deferredBoard.list()).toEqual([]);
+
+		const replayPort: TaskBoardPublicationPort = {
+			transact<T>(operation: () => T): T {
+				const result = operation();
+				try {
+					operation();
+				} catch {
+					// A transaction adapter may swallow the replay attempt; the service still detects it.
+				}
+				return result;
+			},
+			assertTask(): void {},
+		};
+		const replayBoard = new TaskBoardService({ teamDir: join(root, "replay"), self: "lead", publication: replayPort });
+		expect(() => replayBoard.create({ title: "Only one operation" })).toThrow(/exactly once synchronously/);
+		expect(replayBoard.list().map((task) => task.title)).toEqual(["Only one operation"]);
+	});
+
+	it("rejects asynchronous assertion results before creating task data and sinks rejection", async () => {
+		root = mkdtempSync(join(tmpdir(), "task-board-publication-async-assert-"));
+		const publication = {
+			transact<T>(operation: () => T): T {
+				return operation();
+			},
+			assertTask(): Promise<never> {
+				return Promise.reject(new Error("async assertion rejection"));
+			},
+		};
+		const boardService = new TaskBoardService({
+			teamDir: join(root, "team"),
+			self: "lead",
+			publication: publication as never,
+		});
+		expect(() => boardService.create({ title: "Async assertion" })).toThrow(/assertTask must be synchronous/);
+		expect(boardService.list()).toEqual([]);
+		await Promise.resolve();
 	});
 });

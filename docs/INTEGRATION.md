@@ -96,6 +96,8 @@ Conversation delivery checks the spawning session/branch context. In the interac
 
 ## Completion notification contract (renderer)
 
+Notification wakeup is best-effort, not an exactly-once or acknowledged-delivery guarantee. A generic transport error can occur after acceptance, so it is recorded as `send-failed` without automatic replay; the settled result remains retrievable. An adapter may throw `NotificationNotAcceptedError` only when it positively knows rejection occurred before acceptance. Those rejections receive at most two retries (100/250 ms), with consumption/session/branch guards rechecked each time. Stale-context suppression is never retried. Session switches, pending-message cancellation and service disposal cancel queued retries. The Pi adapter does not classify generic `pi.sendMessage` errors as safe to retry.
+
 Conversation delivery injects a `pi.sendMessage` custom message after a short hold (200 ms by default). If `get_subagent_result` consumed the result before dispatch, the notification is skipped. Background `Agent` calls issued within one Pi turn are joined into one message (the Pi turn boundary finalizes the group; non-Pi hosts may use a 100 ms fallback). Once the first result arrives, the group waits up to 30 seconds for peers, then sends available results; stragglers join for up to 15 seconds. Each member is checked against the live session/branch guard at dispatch, and session switches cancel pending messages. Lifecycle events are still immediate. The runtime ships **no message renderer** — this payload is the stable contract a pi-style companion visual extension may target by registering a renderer for the customType; without one the plain-text `content` displays verbatim.
 
 - **customType:** `teammate-notification` (constant exported as `TEAMMATE_NOTIFICATION_TYPE` from `domain/delivery.ts`)
@@ -177,8 +179,184 @@ First-party Tasks are scoped to the active session/team. The public tools are:
 | `tasks_execute` | Run an unblocked pending or claimed task through AgentManager and record an attempt |
 | `tasks_output` / `tasks_stop` | Read latest attempt output or stop its running execution |
 
-Tasks contain `spec`, `context`, `outcome`, requirement revisions/snapshots, optional root `executionPlan`, and `attempts`. `executionPlan` has `{ type, name?, color?, model?, maxTurns? }`; it may be set only through `tasks_create`/`tasks_update`, not `tasks_execute`, and is frozen into the attempt requirement snapshot. On a pending task, `tasks_update { executionPlan: null }` clears the plan and increments `requirementRevision`; an empty `expectedOutput` string is a valid spec patch. Attempt statuses (`running`, `completed`, `stopped`, `failed`) are distinct from task statuses (`pending`, `in_progress`, `in_review`, `completed`, `cancelled`). A completed attempt does not complete its task: owner/coordinator acceptance is explicit. Stopping an attempt is not completion. Review-requested tasks must enter review before acceptance. Task writes atomically use schema version 2 with `requirementRevision`, `spec`, `context` and `attempts` present. Reads accept v2 only when those fields and task/attempt/snapshot structures validate. Unversioned legacy and explicit v1 records normalize missing revision to 1 and missing spec/context/attempts to empty values while preserving supplied valid fields; their next write upgrades to v2. Other or malformed schema versions are rejected, not downgraded.
+Tasks contain `spec`, `context`, `outcome`, requirement revisions/snapshots, optional root `executionPlan`, and `attempts`. `executionPlan` has `{ type, name?, color?, model?, maxTurns? }`; it may be set only through `tasks_create`/`tasks_update`, not `tasks_execute`, and is frozen into the attempt requirement snapshot. On a pending task, `tasks_update { executionPlan: null }` clears the plan and increments `requirementRevision`; an empty `expectedOutput` string is a valid spec patch. Attempt statuses (`running`, `completed`, `stopped`, `failed`) are distinct from task statuses (`pending`, `in_progress`, `in_review`, `completed`, `cancelled`). A completed attempt does not complete its task: owner/coordinator acceptance is explicit. Stopping an attempt is not completion. Review-requested tasks must enter review before acceptance. Task writes atomically use schema version 3 with original-work identity and guarded recovery state, plus `requirementRevision`, `spec`, `context` and `attempts`. Valid unversioned/v1/v2 rows normalize conservatively; already-consumed legacy attempts enter a fixed reservation baseline, not a fresh allowance. Unknown or malformed versions are rejected, not downgraded.
 
 The board is session-scoped. Nested settings `tasks: { autoCascade: false, reminders: false }` are opt-in and default off. With auto-cascade enabled, the service snapshots current task statuses on startup (no replay of those completed tasks) and observes new accepted transitions to `completed` from local board events and the shared task-directory watcher, including newly discovered completed rows and completions by peer board services. Completed task IDs/codes are coalesced into a microtask; pending tasks with an execution plan are dispatched only when at least one dependency matches those completed references and all blockers are clear. UI and automation watchers share a ref-counted filesystem watcher; disposing either observer unsubscribes only that observer. Dispatch uses normal TaskExecutionService/AgentManager admission. Plans are per-task and the requirement revision observed at dispatch is passed into reservation. Automation also supplies `expectedStatus: "pending"`; `reserveExecution` validates both preconditions atomically before mutating the task, preventing a stale pending decision from overwriting a concurrent manual claim. If the status or requirement revision no longer matches (including a concurrent plan change/clear such as `type`, `name`, or `model`), the automatic launch is skipped before spawn without owner/attempt mutation, and its deduplication entry is cleared, without immediate rescheduling, including when the mismatch occurs while waiting to reserve. This pending-status precondition is specific to automation; manual `tasks_execute` behavior is unchanged. Each planned task is launched at most once per service. Typed reservation-lock conflicts may be retried asynchronously at 100/250/500 ms before launch; spawn failures are not retried. Retry exhaustion also clears deduplication so a later completion transition can trigger another eligibility check. Disposal cancels queued work and in-flight reservation retries; TaskExecutionService checks cancellation after reservation and rolls it back before spawning. Session switch/shutdown disables reminders and disposes automation before freezing task-execution admissions and shutting down children. Reminders are lead-only: every four lead `turn_start` calls, reset by any `tasks_*` `tool_result`, a hidden persisted custom message at the safe `turn_end` boundary summarizes relevant lead-unassigned/lead-assigned pending, lead-owned in-progress, and review-requested in-review tasks. It is bounded to 10 items / 1,700 serialized JSON characters and omitted when there are no relevant tasks. There is no child reminder. No task implementation content was copied from external sources.
 
 Board operations serialize `board.lock` (`pid:uuid`, exclusive `wx`) unlink/reclaim through a sibling `board.lock.mutation` directory. Only the marker creator removes it; the marker is never automatically reclaimed. If stranded after a crash, stop every old and new task-board writer, then manually remove it; until then operations fail closed. Stale reclaim rechecks the exact token, validates the PID with `kill(pid, 0)` requiring `ESRCH`, then unlinks and reacquires under the marker; races fail closed. Owner release compares tokens under the marker and asynchronously retries contention at 10/20/40/80/160/320 ms (no busy-wait); after exhaustion it logs and leaves the lock. A surviving owner token remains blocking until release/process exit, after which PID reclaim can proceed unless the marker was stranded. The public events RPC remains compatibility for third-party consumers; its default owner may still be `pi-tasks`. The Tasks Hub implementation and focused automated UI tests are verified; interactive manual smoke testing has not been performed. See [ADR 0009](./decisions/0009-unified-session-tasks.md).
+
+### Native project controller
+
+Native startup claims an exclusive, scoped project session lease before loading
+recovery state or writing the roster/shared run store. Admission stays fenced
+until that startup finishes. Registry/history writes require the physical native
+writer ID, not the conversation owner; roster, task-board and lead-mailbox
+consumers capture the acquired lease so old callbacks cannot adopt a later lease.
+Teardown retains the controller when child cleanup is uncertain and fences writes
+before ending its lease. Root replacement or unavailable scoped identity refuses
+shared recovery; the current scoped identity/catalog implementation supports
+Linux/macOS, not Windows.
+
+The backend binds provisioning, activation and captured run/exit observations to
+that lease. Positive native exit (or never-launched proof) enters
+`disposed_retained`: private output and cold-resume data stay protected, and this
+state is not collection-ready. Normal session teardown can end its lease without
+pretending output references have been retired.
+
+Task settlement promotes its complete result file through the immutable,
+revision-bound task artifact host before durable settlement. Explicit teammate
+shutdown and session end also promote workflow output; the manager can read that
+copy by stable run ID after private result removal or live-record eviction.
+Promotion failure preserves the source and fences shutdown. Artifact writers
+capture their original lease; reads remain available after lease end.
+
+Native explicit teammate shutdown can retire exact private registry/history
+references only after verified disposal, complete output handoff and the scoped
+reference gates. Missing output stays protected even with never-launched proof.
+Durable fences precede manager pointer scrubbing and backend metadata forget;
+ordinary release remains cold-resumable. Pins, worktree evidence, foreign-owner
+scope and unknown task/index scope retain private data. Reference retirement is
+not output handoff or collection authority, and does not delete private files.
+
+Physical collection remains disabled in the native extension. The authenticated
+child allocation barrier closes the bounded native run index; unsupported,
+gapped, overflowed or forced paths remain incomplete. A COMPLETE protocol tag is
+necessary, never sufficient for process, output or reference authority.
+
+Registry/history publication and all three native TaskBoard constructors share
+the existing run-store fence. Catalog v2 keeps permanent collected names after
+transaction/unit pruning; case-only aliases cannot bypass denials. Only a
+provably host-created fresh namespace can have complete fence history. Ordinary
+legacy work remains operational, but unknown history cannot become collectible.
+
+The SDK-bound cleanup consumer combines the original controller's ephemeral
+backend-disposal and successful-retirement witnesses, raw registry/history,
+complete captured manager state, bounded no-follow task references and full
+verified immutable output copies. Missing/opaque/foreign or changing sources stay
+protected. Old receipt JSON cannot recreate runtime authority after restart.
+
+Successful teammate shutdown schedules a fixed original-member readiness/audit;
+controller teardown drains captured work before ending and performs a final
+ending-scope audit before releasing authority. The runtime inventory honestly
+becomes unknown during shutdown: an empty live map is not a terminal clear proof.
+No blanket session-end retirement is introduced. Startup diagnostics are bounded
+and throttled per native process; the destructive core retains its independent
+catalog throttle. Startup dry-run diagnostics can enumerate old project units, but missing original
+runtime witnesses remain unknown; this is not permission to delete old scopes.
+
+`/teams-cleanup [dry-run]` resolves only the current SDK's captured service and
+reports proposed actions/protection without deleting data. `apply` is explicitly
+refused before capability lookup. Both runtime and trace native compositions keep
+`applyCollection: false`; no setting, command or model-provided flag enables it.
+Automated coverage exercises the actual SDK-bound source composition, member
+shutdown and ending-scope audit, command registration and disabled apply. Fake
+launcher/RPC observations in these tests are not live-provider or production
+collection evidence. Unknown prior catalog resources may block admission; owner
+death alone never makes them ready.
+
+## Native aggregate budget envelope
+
+Configured `limits.maxRuns`, `maxWallSeconds`, `maxTokens` and `maxCost` bind to the
+physical native parent session/team. Run reservations include queued, retained,
+cold-resumed and mailbox assignments; settlement does not refund them. Changing
+task names or ownership overrides does not create a new envelope. Limits and the
+wall-clock start remain frozen when that SDK session is reopened, including time
+offline. Effective values are available through `app.resourceBudget.status()`.
+All-zero limits do not create new checkpoints, but do not disable a previously
+persisted envelope's frozen limits.
+
+Tokens are native input + output + cache-write, excluding cache-read. Cost is the
+SDK-reported model-price estimate, not an invoice or hard provider-spend cap;
+meaningful SDK pricing is required (zero reported prices yield a zero estimate,
+not proof of free calls). Lead responses are post-observed. Worker admission
+refreshes native counters before sending launch/resume/retained/mailbox prompts.
+Unknown accounting under a configured usage cap refuses further admission. A
+pending lead response is not treated as persisted billing merely because its
+`message_end` hook fired.
+
+Usage-capped scopes disable SDK background cache warming through an in-memory
+extension decision, without modifying SDK settings. Legacy workers that cannot
+confirm this policy are refused under usage caps. Spend/time exhaustion requests
+bounded owned-child enforcement and releases idle contexts, retaining partial
+output and uncertain cleanup receipts. Ordinary release still keeps private
+cold-resume data; this is not physical GC.
+
+The current adapter cannot certify final accounting solely from an idle RPC
+snapshot at worker exit. It conservatively marks that scope's accounting unknown;
+strict token/cost caps can therefore refuse subsequent work/cold resume after a
+producer closes. This limitation is not repaired by silently rebasing counters or
+starting a helper task. Full final-accounting reconciliation remains pending.
+`reservationRetries` separately limits admission CAS retries, not a per-original-
+work-unit recovery counter.
+
+Checkpoints are no-follow, lease-guarded, session/team-bound metadata: at most
+128 envelopes per project and 4 MiB per envelope. Capacity, stale writes and
+corrupt/newer metadata fail closed; no old envelope is automatically deleted to
+reset a budget. Failed teardown retains the scope for explicit durability retry.
+
+### Opt-in causal metadata tracing (native retention apply disabled)
+
+`tracing.enabled` binds the next native session. The captured publisher records
+scope open/close, allocated/started/settled runs, durable membership changes,
+task status/reservation/attempt binding, promoted task-result pointers and explicit
+acceptance. Board observation includes coalesced external writes. Authenticated
+native children forward only mailbox direction/message IDs when the parent opted
+in; the parent supplies the captured worker incarnation. Observability never
+changes a delivered message into a retryable failure.
+
+Files are hashed-session JSONL under `.pi/teams/traces/v1`, with an allowlisted
+versioned schema. No prompts, message/result bodies, credentials, provider payloads,
+free-form errors or absolute paths are copied. Defaults: 1 MiB/4096 records per
+session, 128 pending records, 16 MiB project quota and 4096 inventory entries.
+The project quota includes opaque regular files and markers; unsafe/unknown data
+is protected, not deleted to make room. Queue/byte/source limits and sink failures
+are visible in the app snapshot and produce an incomplete-trace warning at end.
+Shutdown drains best-effort for at most five seconds before closing authority;
+late work keeps its original scope and cannot adopt a replacement session.
+
+`retentionSeconds` is not a native collection permission. Owned retention checks
+bind exact root/source/lease/owner pages, original-owner rollback and pinned data;
+native apply remains disabled, so inactive traces are not automatically pruned.
+Project exhaustion refuses further writes rather than deleting unknown data.
+Private runtime GC is also disabled. These debug traces are not durable task
+result manifests or a substitute for output handoff. A single local 128-record microbenchmark measured
+about 28–35 ms per serial append (Node 24/macOS, empty versus 16 opaque files and a 3500-record prefix);
+this is not an accepted-task/provider benchmark or a performance-improvement claim.
+
+Native tracing now supplies a separate scoped-owner mutex. Its bounded record
+binds the cached host/PID-birth identity; only fresh same-host positive death plus
+exact record/inode revalidation permits stale-lock recovery. Live, foreign,
+legacy, corrupt or unknown records stay protected. Short metadata commits share
+the existing synchronous store gate to fence concurrent reclaim/create races;
+the awaited trace operation holds neither that gate nor the GC/catalog mutex.
+The injected mutex reports its coordination bytes/entry into trace admission.
+This recovers only coordination ownership, not permission to remove inactive
+trace files or private runtime data. The owned collector is implemented and
+fixture-tested; production activation remains explicitly out of scope.
+
+
+## Original-work recovery guard and offline evaluation
+
+One original `workUnitId` owns an initial execution plus two corrective
+reservations. Explicit `continuationOf` links preserve that identity across task
+renames, follow-up producers/consumers and restart. Reservations are durable,
+root-first and never refunded merely because launch, review or a later child
+write failed. Linked tasks cannot mint a fresh recovery allowance.
+
+`/tasks recovery-allow <task-id-or-code>` requires interactive human confirmation
+of the exact exhausted original unit, scope and budget state. Its one-use grant
+cannot be replayed after changes; peer/model messages and ordinary retry settings
+are not approval. Legacy reservation baselines stay fixed when granting more work.
+
+The accepted-outcome benchmark is a deterministic FakeBackend composition with
+an independent full-artifact digest check before explicit task acceptance. It
+measures neither live provider throughput nor billing or model quality.
+
+Skill tooling in [`scripts/skills-eval/README.md`](../scripts/skills-eval/README.md)
+pins copied complete skill/prompt/input snapshots and paired counterbalanced run
+records. Planning leaves `execution: "not_run"`; capture ingests only explicitly
+supplied response bytes. Offline integrity/structural checks do not execute a
+model or replace human quality review. Unknown cost/time/token metrics stay null;
+there is no live A/B, invoice, hard-spend-cap or speedup claim. The create-agent
+entrypoint was shortened by moving its example verbatim, not by proving improved
+model performance.

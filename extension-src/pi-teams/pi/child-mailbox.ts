@@ -9,6 +9,7 @@ import { MailboxService } from "../app/mailbox-service.js";
 import { formatMailboxMessageForInjection, isMailboxAddress } from "../domain/mailbox.js";
 
 export interface ChildMailboxOptions {
+	onMessage?: (direction: "sent" | "received", id: string) => void;
 	teamDir: string;
 	teamKey: string;
 	self: string;
@@ -83,6 +84,7 @@ export function watchChildMailbox(options: ChildMailboxOptions): ChildMailboxHan
 		self: options.self,
 		...(options.membershipId !== undefined ? { selfMembershipId: options.membershipId } : {}),
 		warn,
+		...(options.onMessage ? { onMessage: options.onMessage } : {}),
 	});
 	mkdirSync(service.inboxDir, { recursive: true, mode: 0o700 });
 	chmodSync(service.inboxDir, 0o700);

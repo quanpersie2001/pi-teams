@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { resolveAgentSnapshot } from "../../extension-src/pi-teams/domain/agent-definition.js";
 import { EMPTY_USAGE } from "../../extension-src/pi-teams/domain/agent-run.js";
-import {
-	isConversationOwner,
-	isExtensionOwner,
-	type ParentSessionRef,
-} from "../../extension-src/pi-teams/domain/delivery.js";
+import { isConversationOwner, isExtensionOwner } from "../../extension-src/pi-teams/domain/delivery.js";
 import {
 	PROTOCOL_VERSION,
 	rpcError,
@@ -15,11 +11,7 @@ import {
 	toRunSnapshot,
 } from "../../extension-src/pi-teams/domain/integration-protocol.js";
 import { type TranscriptSnapshot, transcriptItemsAfter } from "../../extension-src/pi-teams/domain/transcript.js";
-import {
-	supportsChangedFiles,
-	type WorktreeInfo,
-	type WorktreeResult,
-} from "../../extension-src/pi-teams/domain/worktree.js";
+import { supportsChangedFiles, type WorktreeInfo } from "../../extension-src/pi-teams/domain/worktree.js";
 
 describe("transcript contract", () => {
 	it("returns only transcript items after the supplied cursor", () => {
@@ -62,13 +54,6 @@ describe("owner and delivery contracts", () => {
 		expect(isConversationOwner(conversation)).toBe(true);
 		expect(isExtensionOwner(conversation)).toBe(false);
 		expect(isExtensionOwner(extension)).toBe(true);
-		expect(extension.ref).toBe("task-123");
-	});
-
-	it("models a parent session ref with optional leaf", () => {
-		const parent: ParentSessionRef = { sessionId: "s-1" };
-		expect(parent.leafId).toBeUndefined();
-		expect({ ...parent, leafId: "leaf-9" }).toEqual({ sessionId: "s-1", leafId: "leaf-9" });
 	});
 });
 
@@ -77,21 +62,6 @@ describe("worktree contracts", () => {
 		const info: WorktreeInfo = { baseRepo: "/repo", path: "/repo/.worktrees/run-1" };
 		expect(supportsChangedFiles(info)).toBe(false);
 		expect(supportsChangedFiles({ branch: "agent/task-123-a1b2c3d4" })).toBe(true);
-	});
-
-	it("shapes retained worktree preservation metadata without an automatic merge command", () => {
-		const branch = "agent/task-123-a1b2c3d4";
-		const result: WorktreeResult = {
-			branch,
-			hasChanges: true,
-			baseSha: "a1b2c3d4",
-			commitSha: "b2c3d4e5",
-			commits: ["b2c3d4e5"],
-			cherryPickCommand: "git cherry-pick b2c3d4e5",
-			path: "/repo/.worktrees/run-1",
-		};
-		expect(result.cherryPickCommand).toBe("git cherry-pick b2c3d4e5");
-		expect(result.path).toBe("/repo/.worktrees/run-1");
 	});
 });
 

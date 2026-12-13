@@ -5,7 +5,7 @@
 // it must not be polled to control an active run. Filesystem reads only —
 // process launch/ownership operations live in process-launchers.ts.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { boundedToolResult, type TranscriptItem } from "../domain/transcript.js";
 
@@ -121,11 +121,39 @@ export function transcriptDirSignature(sessionDir: string): string {
  * surfaces treat interactive and headless history identically.
  */
 export function readTranscriptItems(sessionDir: string, sessionName?: string): TranscriptItem[] {
+	return readTranscriptFiles(listSessionFiles(sessionDir), sessionName);
+}
+
+/** Read one recorded native file; its display name need not match its filename. */
+export function readTranscriptFileItems(sessionFile: string, byteLimit?: number): TranscriptItem[] {
+	if (byteLimit !== undefined && (!Number.isSafeInteger(byteLimit) || byteLimit < 0))
+		throw new TypeError("Invalid native transcript byte boundary");
+	return readTranscriptFiles([sessionFile], undefined, byteLimit);
+}
+
+function readTranscriptContent(file: string, byteLimit?: number): string {
+	if (byteLimit === undefined) return readFileSync(file, "utf-8");
+	const fd = openSync(file, "r");
+	try {
+		const bytes = Buffer.alloc(byteLimit);
+		let offset = 0;
+		while (offset < bytes.length) {
+			const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+			if (count === 0) break;
+			offset += count;
+		}
+		return bytes.subarray(0, offset).toString("utf8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function readTranscriptFiles(files: readonly string[], sessionName?: string, byteLimit?: number): TranscriptItem[] {
 	const items: TranscriptItem[] = [];
-	for (const filePath of listSessionFiles(sessionDir)) {
+	for (const filePath of files) {
 		let content: string;
 		try {
-			content = readFileSync(filePath, "utf-8");
+			content = readTranscriptContent(filePath, byteLimit);
 		} catch {
 			continue;
 		}

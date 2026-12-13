@@ -32,9 +32,6 @@ const REGISTRY = {} as unknown as AgentRegistry;
 describe("team task tool catalog", () => {
 	it("keeps child task tools to canonical unified CRUD names", () => {
 		expect(TEAM_TASK_TOOL_NAMES).toEqual(["tasks_create", "tasks_list", "tasks_get", "tasks_update", "tasks_cancel"]);
-	});
-
-	it("builds exactly the child-safe unified task tools in constant order", () => {
 		const tools = createTeamTaskTools(() => undefined);
 		expect(tools.map((tool) => tool.name)).toEqual([...TEAM_TASK_TOOL_NAMES]);
 	});

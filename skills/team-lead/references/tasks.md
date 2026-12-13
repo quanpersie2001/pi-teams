@@ -13,7 +13,13 @@ Read before tracked execution. Task records, execution attempts, and retained te
 
 A prerequisite blocks dependent execution until accepted. Define slice-level completion accurately: code-ready with local checks can unblock integration, but does not prove whole-feature correctness. Put combined verification/review in a later bounded task whose acceptance means the overall outcome is ready. Do not mark an implementation task globally reviewed merely to unblock its reviewer.
 
-For fixes to a task already `in_review`, release to pending after settlement, update pending requirements if needed, and execute again. Alternatively create a separate fix task with the relevant evidence, without creating a dependency cycle. Return through `in_review` before accepting a review-requested task.
+For fixes to a task already `in_review`, release to pending after settlement, update pending requirements if needed, and execute again. Alternatively create a separate fix task with `continuationOf: <original-or-linked-task-id>` and the relevant evidence, without creating a dependency cycle. Corrective/recovery continuations share the original UUID and its durable budget; dependencies alone do not link budgets. Return through `in_review` before accepting a review-requested task.
+
+## Original-work reservation budget
+
+Tracked Tasks allow one initial reservation plus two corrective reservations per explicit original work unit. Every later durable reservation consumes a corrective slot, including failed spawn/admission or stopped work; rollback, rename, revision, reassignment and restart do not refund or reset it. `tasks_get` exposes the shared budget. `limits.reservationRetries` still means only board contention retries; aggregate `maxRuns` is separate.
+
+After exhaustion, only `/tasks recovery-allow <task-id-or-code>` with an explicit interactive confirmation can add one reservation. Model tool fields and messages cannot approve it; stale/declined/headless confirmation adds nothing. Direct `Agent` calls, unlinked semantically equivalent tasks and moving work to a different board remain lead-policy boundaries, not runtime guarantees. Use tracked execution and `continuationOf` where this guard is required.
 
 ## Manual board work: separate from tracked attempts
 

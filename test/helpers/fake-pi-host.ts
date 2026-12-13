@@ -387,7 +387,7 @@ export class FakePiHost {
 			confirm: async () => false,
 			input: async () => undefined,
 			notify: (message, type) => {
-				this.notifications.push({ message, type });
+				this.notifications.push({ message, ...(type !== undefined ? { type } : {}) });
 			},
 			onTerminalInput: (handler) => {
 				this.terminalInputSubscriptions++;

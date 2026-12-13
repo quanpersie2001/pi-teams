@@ -110,9 +110,10 @@ describe("peer runtime host integration", () => {
 				const observer = new LocalPeerHost(join(root, "peer"));
 				expect(await observer.list(runtime.projectId)).toHaveLength(1);
 				fail(new Error("pipe helper exited"));
-				await vi.waitFor(async () => expect(await observer.list(runtime.projectId)).toHaveLength(0), {
-					timeout: process.platform === "win32" ? 5_000 : undefined,
-				});
+				await vi.waitFor(
+					async () => expect(await observer.list(runtime.projectId)).toHaveLength(0),
+					process.platform === "win32" ? { timeout: 5_000 } : undefined,
+				);
 				expect(close).toHaveBeenCalledOnce();
 			} finally {
 				ingressSpy.mockRestore();
@@ -321,4 +322,144 @@ describe("peer runtime host integration", () => {
 		await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
 		adapter.dispose();
 	});
+});
+
+async function withRetryableRuntime(
+	run: (
+		runtime: NonNullable<Awaited<ReturnType<typeof startPeerRuntime>>>,
+		close: ReturnType<typeof vi.fn>,
+		root: string,
+	) => Promise<void>,
+): Promise<void> {
+	const previous = process.env.PI_TEAMS_CHILD;
+	delete process.env.PI_TEAMS_CHILD;
+	const root = await runtimeTempRoot("pt-retry-");
+	const close = vi.fn(async () => {});
+	const ingress = vi.spyOn(peerTransport, "startPeerIngress").mockResolvedValue({
+		failure: new Promise<Error>(() => {}),
+		close,
+	});
+	const runtime = await startPeerRuntime({
+		pi: { on: () => () => {}, sendUserMessage: vi.fn() } as unknown as ExtensionAPI,
+		ctx: {
+			sessionManager: { getSessionId: () => "retry-session", getCwd: () => root },
+			ui: { notify: vi.fn() },
+		} as never,
+		root,
+		enabled: true,
+		policy: "hold",
+	});
+	try {
+		if (!runtime) throw new Error("mock peer runtime did not start");
+		await run(runtime, close, root);
+	} finally {
+		vi.restoreAllMocks();
+		await runtime?.dispose();
+		ingress.mockRestore();
+		await rm(root, { recursive: true, force: true });
+		if (previous === undefined) delete process.env.PI_TEAMS_CHILD;
+		else process.env.PI_TEAMS_CHILD = previous;
+	}
+}
+
+describe("peer disposal completion and retry", () => {
+	it.each(["close", "remove"] as const)("retries failed %s without claiming disposed means complete", async (stage) => {
+		await withRetryableRuntime(async (runtime, close, root) => {
+			const failure = new Error("retryable cleanup");
+			const remove = vi.spyOn(LocalPeerHost.prototype, "remove");
+			if (stage === "close") close.mockRejectedValueOnce(failure);
+			else remove.mockRejectedValueOnce(failure);
+			await expect(runtime.dispose()).rejects.toBe(failure);
+			await runtime.dispose();
+			expect(close).toHaveBeenCalledTimes(stage === "close" ? 2 : 1);
+			expect(remove).toHaveBeenCalledTimes(stage === "remove" ? 2 : 1);
+			expect(await new LocalPeerHost(join(root, "peer")).list(runtime.projectId)).toEqual([]);
+		});
+	});
+
+	it("makes concurrent disposal wait for the same cleanup instead of returning early", async () => {
+		await withRetryableRuntime(async (runtime, close) => {
+			const gate = Promise.withResolvers<void>();
+			close.mockImplementationOnce(() => gate.promise);
+			const first = runtime.dispose();
+			let secondResolved = false;
+			const second = runtime.dispose().then(() => {
+				secondResolved = true;
+			});
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			try {
+				expect(secondResolved).toBe(false);
+			} finally {
+				gate.resolve();
+				await Promise.allSettled([first, second]);
+			}
+			expect(close).toHaveBeenCalledOnce();
+		});
+	});
+
+	it("rejects activity after disposal rather than republishing its advertisement", async () => {
+		await withRetryableRuntime(async (runtime, _close, root) => {
+			await runtime.dispose();
+			await expect(runtime.setActivity("must not revive")).rejects.toThrow(/disposed|not published/);
+			expect(await new LocalPeerHost(join(root, "peer")).list(runtime.projectId)).toEqual([]);
+		});
+	});
+
+	it("joins an in-flight activity publish before withdrawing the advertisement", async () => {
+		await withRetryableRuntime(async (runtime, _close, root) => {
+			const gate = Promise.withResolvers<void>();
+			const originalPublish = LocalPeerHost.prototype.publish;
+			vi.spyOn(LocalPeerHost.prototype, "publish").mockImplementationOnce(async function (this: LocalPeerHost, ad) {
+				await gate.promise;
+				await originalPublish.call(this, ad);
+			});
+			const remove = vi.spyOn(LocalPeerHost.prototype, "remove");
+			const activity = runtime.setActivity("pending activity");
+			const disposing = runtime.dispose();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			try {
+				expect(remove).not.toHaveBeenCalled();
+			} finally {
+				gate.resolve();
+				await Promise.allSettled([activity, disposing]);
+			}
+			expect(await new LocalPeerHost(join(root, "peer")).list(runtime.projectId)).toEqual([]);
+		});
+	});
+});
+
+it("does not inject queued delivery into the SDK after the adapter was disposed", async () => {
+	const sendUserMessage = vi.fn();
+	const adapter = createSafePeerSdkAdapter({ on: () => () => {}, sendUserMessage } as unknown as ExtensionAPI);
+	adapter.dispose();
+	await expect(adapter.inject("late message", "idle")).rejects.toThrow(/disposed/);
+	expect(sendUserMessage).not.toHaveBeenCalled();
+});
+
+it("returns retryable ownership when partial peer startup cleanup fails", async () => {
+	const previous = process.env.PI_TEAMS_CHILD;
+	delete process.env.PI_TEAMS_CHILD;
+	const root = await runtimeTempRoot("pt-start-retry-");
+	const close = vi.fn(async () => {}).mockRejectedValueOnce(new Error("startup close failed"));
+	vi.spyOn(peerTransport, "startPeerIngress").mockResolvedValue({ failure: new Promise<Error>(() => {}), close });
+	vi.spyOn(LocalPeerHost.prototype, "publish").mockRejectedValueOnce(new Error("startup publish failed"));
+	try {
+		const outcome: unknown = await startPeerRuntime({
+			pi: { on: () => () => {}, sendUserMessage: vi.fn() } as unknown as ExtensionAPI,
+			ctx: { sessionManager: { getSessionId: () => "partial", getCwd: () => root }, ui: { notify: vi.fn() } } as never,
+			root,
+			enabled: true,
+			policy: "hold",
+		}).catch((error: unknown) => error);
+		expect(outcome).toMatchObject({ cleanup: { dispose: expect.any(Function) } });
+		if (typeof outcome !== "object" || outcome === null || !("cleanup" in outcome))
+			throw new Error("Missing cleanup receipt");
+		await (outcome.cleanup as { dispose(): Promise<void> }).dispose();
+		expect(close).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.restoreAllMocks();
+		await rm(root, { recursive: true, force: true });
+		if (previous === undefined) delete process.env.PI_TEAMS_CHILD;
+		else process.env.PI_TEAMS_CHILD = previous;
+	}
 });

@@ -19,7 +19,7 @@ import { TaskBoardService } from "../../extension-src/pi-teams/app/task-board-se
 import { TaskExecutionService } from "../../extension-src/pi-teams/app/task-execution-service.js";
 import { TeamService, type TeamStore } from "../../extension-src/pi-teams/app/team-service.js";
 import { WorktreeService } from "../../extension-src/pi-teams/app/worktree-service.js";
-import { AgentLaunchCleanupPendingError } from "../../extension-src/pi-teams/domain/backend.js";
+import { AgentLaunchCleanupPendingError, type BackendStatus } from "../../extension-src/pi-teams/domain/backend.js";
 import type { SubagentsSettings } from "../../extension-src/pi-teams/domain/config.js";
 import { sanitizeSettings } from "../../extension-src/pi-teams/domain/config.js";
 import type { AgentLifecycleEvent } from "../../extension-src/pi-teams/domain/integration-protocol.js";
@@ -64,6 +64,8 @@ function makeManager(
 		getSessionId?: () => string;
 		now?: () => number;
 		store?: MemoryRunStore;
+		withoutStore?: boolean;
+		idFactory?: () => string;
 		teardownGraceMs?: number;
 		worktreeService?: WorktreeService;
 	} = {},
@@ -83,11 +85,13 @@ function makeManager(
 		cwd: "/tmp/project",
 		configCwd: "/tmp/project",
 		getSessionId: options.getSessionId ?? (() => "session-main"),
-		registryStore: store,
-		idFactory: () => {
-			nextId += 1;
-			return `run-${nextId}`;
-		},
+		...(options.withoutStore !== true ? { registryStore: store } : {}),
+		idFactory:
+			options.idFactory ??
+			(() => {
+				nextId += 1;
+				return `run-${nextId}`;
+			}),
 		...(options.now !== undefined ? { now: options.now } : {}),
 		...(options.teardownGraceMs !== undefined ? { teardownGraceMs: options.teardownGraceMs } : {}),
 		...(options.worktreeService !== undefined ? { worktreeService: options.worktreeService } : {}),
@@ -110,7 +114,293 @@ async function settle(_manager?: AgentManager, _ms?: number): Promise<void> {
 	for (let turn = 0; turn < 12; turn++) await Promise.resolve();
 }
 
+describe("captured private cleanup inventory", () => {
+	it.each([undefined, ""])("rejects absent SDK binding %s instead of adopting the fallback sentinel", (sdk) => {
+		const fx = makeManager();
+		const manager = new AgentManager({
+			registry: fx.registry,
+			settings: settings(),
+			backends: [fx.backend],
+			cwd: "/tmp/project",
+			configCwd: "/tmp/project",
+			...(sdk === undefined ? {} : { getSessionId: () => sdk }),
+		});
+		const old = manager.capturePrivateCleanupInventory();
+		expect.soft(old()).toEqual({ state: "unknown", records: [] });
+		manager.beginSession("known-native-sdk");
+		expect(old().state).toBe("unknown");
+		expect(manager.capturePrivateCleanupInventory()()).toEqual({ state: "complete", records: [] });
+	});
+
+	it("fences terminal finalization and anonymous release independently through disposal awaits", async () => {
+		const fx = makeManager();
+		await load(fx);
+		const run = await spawnBg(fx.manager);
+		await settle();
+		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const original = fx.backend.dispose.bind(fx.backend);
+		let index = 0;
+		vi.spyOn(fx.backend, "dispose").mockImplementation(async (handle) => {
+			const current = index++;
+			const gate = gates[current];
+			const admission = entered[current];
+			if (!gate || !admission) throw new Error("Unexpected fixture cleanup");
+			admission.resolve();
+			await gate.promise;
+			await original(handle);
+		});
+		const read = fx.manager.capturePrivateCleanupInventory();
+		fx.backend.complete(run.id, "done");
+		await entered[0]?.promise;
+		expect(fx.manager.get(run.id)?.status).toBe("completed");
+		expect.soft(read().state).toBe("unknown");
+		const release = fx.manager.release(run.id);
+		await entered[1]?.promise;
+		gates[0]?.resolve();
+		await fx.manager.whenSettled(run.id);
+		await settle();
+		expect.soft(read().state).toBe("unknown"); // Finalization finished, explicit release still pending.
+		gates[1]?.resolve();
+		await release;
+		expect(read().state).toBe("complete");
+	});
+
+	it("binds empty inventory to the original session generation, even for the same SDK ID", async () => {
+		const fx = makeManager();
+		const read = fx.manager.capturePrivateCleanupInventory();
+		expect(read()).toEqual({ state: "complete", records: [] });
+		await fx.manager.shutdownSession();
+		expect(read().state).toBe("unknown");
+		fx.manager.beginSession("session-main");
+		expect(read().state).toBe("unknown");
+		expect(fx.manager.capturePrivateCleanupInventory()()).toEqual({ state: "complete", records: [] });
+	});
+
+	it.each([undefined, "pending-native"])(
+		"observes pending %s allocation before a run exists and drains refusal",
+		async (name) => {
+			const fx = makeManager();
+			await load(fx);
+			const read = fx.manager.capturePrivateCleanupInventory();
+			const gate = Promise.withResolvers<void>();
+			fx.backend.admissionGate = gate.promise;
+			fx.backend.admissionError = new Error("fixture admission refused");
+			const pending = fx.manager.spawn({
+				type: "general-purpose",
+				prompt: "wait",
+				run_in_background: true,
+				...(name ? { name } : {}),
+			});
+			const rejected = expect(pending).rejects.toThrow("fixture admission refused");
+			await settle();
+			expect(fx.manager.list()).toHaveLength(0);
+			expect(read().state).toBe("unknown");
+			gate.resolve();
+			await rejected;
+			expect(read()).toEqual({ state: "complete", records: [] });
+		},
+	);
+
+	it("retains detached raw private paths and canonical idle-child projection instead of public snapshots", async () => {
+		const fx = makeManager();
+		await load(fx);
+		const read = fx.manager.capturePrivateCleanupInventory();
+		const run = await fx.manager.spawn({
+			type: "general-purpose",
+			name: "idle-native",
+			prompt: "work",
+			run_in_background: true,
+		});
+		expect(read().state).toBe("unknown");
+		await settle();
+		fx.backend.complete(run.id, "full result", "/tmp/native-private/session.jsonl", {
+			resultFile: "/tmp/native-private/result.md",
+		});
+		await fx.manager.whenSettled(run.id);
+		await settle();
+		const snapshot = read();
+		expect(snapshot.state).toBe("complete");
+		expect(snapshot.records).toMatchObject([
+			{
+				id: run.id,
+				nativeWriterId: "session-main",
+				scope: { sessionId: "session-main" },
+				sessionFile: "/tmp/native-private/session.jsonl",
+				resultFile: "/tmp/native-private/result.md",
+				handle: { runDir: `/tmp/child-${run.id}` },
+			},
+		]);
+		const first = snapshot.records[0] as { sessionFile: string; raw: { sessionFile: string } };
+		expect(first.raw.sessionFile).toBe("/tmp/native-private/session.jsonl");
+		first.sessionFile = "/mutated";
+		first.raw.sessionFile = "/mutated";
+		expect(read().records[0]).toMatchObject({
+			sessionFile: "/tmp/native-private/session.jsonl",
+			raw: { sessionFile: "/tmp/native-private/session.jsonl" },
+		});
+		vi.spyOn(fx.backend, "serializeHandle").mockReturnValue(undefined);
+		expect(read().state).toBe("unknown");
+	});
+
+	it("observes a resume intent while it awaits source finalization before allocation", async () => {
+		const fx = makeManager();
+		await load(fx);
+		const run = await spawnBg(fx.manager);
+		await settle();
+		fx.backend.complete(run.id, "done");
+		await fx.manager.whenSettled(run.id);
+		await fx.manager.release(run.id);
+		const gate = Promise.withResolvers<void>();
+		const internals = fx.manager as unknown as { runs: Map<string, { finalizePromise?: Promise<void> }> };
+		const internal = internals.runs.get(run.id);
+		if (!internal) throw new Error("Missing fixture source");
+		internal.finalizePromise = gate.promise;
+		const read = fx.manager.capturePrivateCleanupInventory();
+		expect(read().state).toBe("complete");
+		const pending = fx.manager.resume(run.id, "resume");
+		const rejected = expect(pending).rejects.toThrow(/no persisted session/);
+		expect(read().state).toBe("unknown");
+		gate.resolve();
+		await rejected;
+		expect(read().state).toBe("complete");
+	});
+
+	it("rechecks the captured scope after synchronous handle projection", async () => {
+		const fx = makeManager();
+		await load(fx);
+		const run = await fx.manager.spawn({
+			type: "general-purpose",
+			name: "projection-native",
+			prompt: "work",
+			run_in_background: true,
+		});
+		await settle();
+		fx.backend.complete(run.id, "done");
+		await fx.manager.whenSettled(run.id);
+		await settle();
+		const original = fx.backend.serializeHandle.bind(fx.backend);
+		const projection = vi.spyOn(fx.backend, "serializeHandle").mockImplementation((handle) => {
+			fx.manager.blockAdmissions("scope changed during projection");
+			return original(handle);
+		});
+		const result = fx.manager.capturePrivateCleanupInventory()();
+		expect(projection).toHaveBeenCalled();
+		expect(result).toEqual({ state: "unknown", records: [] });
+	});
+
+	it("fails closed before iterating an oversized record source", () => {
+		const fx = makeManager();
+		const internals = fx.manager as unknown as { runs: Map<string, unknown> };
+		for (let index = 0; index < 4097; index++) internals.runs.set(`oversized-${index}`, null);
+		expect(fx.manager.capturePrivateCleanupInventory()()).toEqual({ state: "unknown", records: [] });
+	});
+});
+
+describe("post-success teammate shutdown diagnostics", () => {
+	const roots: string[] = [];
+	afterEach(() => {
+		vi.restoreAllMocks();
+		for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+	});
+	async function ready() {
+		const fx = makeManager();
+		await load(fx);
+		const teamDir = mkdtempSync(join(tmpdir(), "shutdown-observer-"));
+		roots.push(teamDir);
+		let saved: string | undefined;
+		const team = new TeamService({
+			sessionId: "session-main",
+			store: {
+				teamDir,
+				readRoster: () => (saved === undefined ? undefined : JSON.parse(saved)),
+				writeRoster: (roster) => {
+					saved = JSON.stringify(roster);
+				},
+			},
+		});
+		team.sessionStart();
+		fx.manager.setTeamService(team);
+		const run = await fx.manager.spawn({
+			type: "general-purpose",
+			name: "observed",
+			prompt: "work",
+			run_in_background: true,
+		});
+		await settle();
+		fx.backend.complete(run.id, "done");
+		await fx.manager.whenSettled(run.id);
+		await settle();
+		return { ...fx, membershipId: fx.manager.teammateMembershipId("observed") };
+	}
+
+	it("deduplicates requests and notifies original listeners/member only after locks and operation settle", async () => {
+		const fx = await ready();
+		const read = fx.manager.capturePrivateCleanupInventory();
+		const seen: unknown[] = [];
+		const remove = fx.manager.registerTeammateShutdownObserver((observation) => {
+			expect(read().state).toBe("complete");
+			expect(fx.manager.teammateMembershipId("observed")).toBeUndefined();
+			seen.push(observation);
+		});
+		const first = fx.manager.shutdownTeammate("observed");
+		const second = fx.manager.shutdownTeammate("observed");
+		expect(second).toBe(first);
+		remove();
+		const newer = vi.fn();
+		fx.manager.registerTeammateShutdownObserver(newer);
+		expect(await first).toBe(true);
+		await settle();
+		expect(seen).toEqual([{ name: "observed", membershipId: fx.membershipId }]);
+		expect(newer).not.toHaveBeenCalled();
+	});
+
+	it("does not turn throwing or rejecting diagnostics into a failed original shutdown", async () => {
+		const fx = await ready();
+		fx.manager.registerTeammateShutdownObserver(() => {
+			throw new Error("diagnostic failed");
+		});
+		fx.manager.registerTeammateShutdownObserver(() => Promise.reject(new Error("async diagnostic failed")));
+		expect(await fx.manager.shutdownTeammate("observed")).toBe(true);
+		await settle();
+		expect(fx.manager.teammateMembershipId("observed")).toBeUndefined();
+	});
+
+	it("does not emit success for unknown membership or failed cleanup", async () => {
+		const fx = await ready();
+		const observer = vi.fn();
+		fx.manager.registerTeammateShutdownObserver(observer);
+		expect(await fx.manager.shutdownTeammate("missing")).toBe(false);
+		fx.backend.disposeError = new Error("fixture disposal refused");
+		await expect(fx.manager.shutdownTeammate("observed")).rejects.toThrow();
+		await settle();
+		expect(observer).not.toHaveBeenCalled();
+	});
+});
+
 describe("AgentManager concurrency", () => {
+	it("rejects a reused live ID without replacing its run or child when no store is configured", async () => {
+		const fixture = makeManager({ withoutStore: true, idFactory: () => "reused-id" });
+		await load(fixture);
+		const first = await fixture.manager.spawn({ type: "general-purpose", prompt: "first", run_in_background: true });
+		await vi.waitFor(() => expect(fixture.manager.get(first.id)?.status).toBe("running"));
+		const internals = fixture.manager as unknown as {
+			runs: Map<string, { record: { handle?: { handle: string } } }>;
+		};
+		const original = internals.runs.get(first.id);
+		const originalHandle = original?.record.handle;
+
+		await expect(
+			fixture.manager.spawn({ type: "general-purpose", prompt: "must not replace", run_in_background: true }),
+		).rejects.toThrow(/ID|run|allocat/i);
+
+		expect(internals.runs.get(first.id)).toBe(original);
+		expect(internals.runs.get(first.id)?.record.handle).toBe(originalHandle);
+		expect(fixture.manager.get(first.id)?.status).toBe("running");
+		expect(fixture.backend.launches).toHaveLength(1);
+		expect(fixture.backend.disposedHandles).toEqual([]);
+	});
+
 	it("fences failed-launch ownership, named admission and capacity while retaining the registry receipt", async () => {
 		const fixture = makeManager({ settingsOverrides: { maxConcurrent: 1 } });
 		await load(fixture);
@@ -177,7 +467,7 @@ describe("AgentManager concurrency", () => {
 			await spawnBg(fixture.manager),
 			await spawnBg(fixture.manager),
 			await spawnBg(fixture.manager),
-		];
+		] as const;
 		await settle(fixture.manager, 20);
 
 		// First two launched immediately, rest queued in order.
@@ -549,6 +839,39 @@ describe("AgentManager pane attachment capability", () => {
 	});
 });
 
+describe("progress persistence", () => {
+	it("flushes a named progress update once and skips an unchanged connection update", async () => {
+		const fixture = makeManager();
+		await load(fixture);
+		const run = await fixture.manager.spawn({
+			type: "general-purpose",
+			name: "progress",
+			prompt: "work",
+			run_in_background: true,
+		});
+		await settle();
+		const writes = vi.spyOn(fixture.store, "writeRegistry");
+		fixture.backend.setStatus(run.id, { state: "running", turns: 2, toolUses: 3 });
+		await settle();
+		expect(writes).toHaveBeenCalledTimes(1);
+		writes.mockClear();
+		fixture.backend.setStatus(run.id, { state: "running" });
+		await settle();
+		expect(writes).not.toHaveBeenCalled();
+
+		fixture.backend.setStatus(run.id, { state: "disconnected", turns: 2, toolUses: 3 });
+		await settle();
+		expect(writes).toHaveBeenCalledTimes(1);
+		writes.mockClear();
+		fixture.backend.setStatus(run.id, { state: "running" });
+		await settle();
+		expect(writes).toHaveBeenCalledTimes(1);
+		fixture.backend.complete(run.id, "done");
+		await fixture.manager.whenSettled(run.id);
+		writes.mockRestore();
+	});
+});
+
 describe("get_subagent_result full-result channel", () => {
 	let tempDir: string | undefined;
 
@@ -580,6 +903,49 @@ describe("get_subagent_result full-result channel", () => {
 		const second = await fixture.manager.getResult(record.id);
 		expect(second).toContain(fullAnswer.trim());
 		expect(fixture.manager.get(record.id)?.resultConsumed).toBe(true);
+	});
+
+	it("returns stopped partial output from the artifact and preserves its history metadata", async () => {
+		const fixture = makeManager();
+		await load(fixture);
+		tempDir = mkdtempSync(join(tmpdir(), "teams-result-"));
+		const resultFile = join(tempDir, "partial.md");
+		writeFileSync(resultFile, "partial work before stop");
+
+		const record = await spawnBg(fixture.manager);
+		await settle(fixture.manager, 20);
+		fixture.backend.setStatus(record.id, { state: "stopped", resultFile });
+		await fixture.manager.whenSettled(record.id);
+
+		expect(fixture.manager.get(record.id)).toMatchObject({ status: "stopped", resultFile });
+		expect(await fixture.manager.getResult(record.id)).toContain("partial work before stop");
+		expect(fixture.store.history).toMatchObject([{ id: record.id, status: "stopped", resultFile }]);
+		expect(fixture.manager.getHistoricalRun(record.id)).toMatchObject({ status: "stopped", resultFile });
+	});
+
+	it("preserves stopped artifact metadata while reconciling a persisted terminal status", async () => {
+		const fixture = makeManager();
+		await load(fixture);
+		tempDir = mkdtempSync(join(tmpdir(), "teams-result-"));
+		const resultFile = join(tempDir, "persisted-partial.md");
+		writeFileSync(resultFile, "persisted partial output");
+
+		const record = await spawnBg(fixture.manager);
+		await settle(fixture.manager, 20);
+		const internals = fixture.manager as unknown as {
+			runs: Map<string, { record: { status: string } }>;
+			reconcileBackendStatus(internal: { record: { status: string } }, status: BackendStatus): Promise<void>;
+		};
+		const internal = internals.runs.get(record.id);
+		if (!internal) throw new Error("Manager run was not allocated");
+		// Simulate a terminal status restored before the backend's persisted outcome is reconciled.
+		internal.record.status = "stopped";
+		await internals.reconcileBackendStatus(internal, { state: "stopped", resultFile });
+
+		expect(fixture.manager.get(record.id)).toMatchObject({ status: "stopped", resultFile });
+		expect(await fixture.manager.getResult(record.id)).toContain("persisted partial output");
+		expect(fixture.manager.getHistoricalRun(record.id)).toMatchObject({ status: "stopped", resultFile });
+		await fixture.manager.shutdownSession();
 	});
 
 	it("falls back to the inline copy with an honest note when the result file is unreadable", async () => {
@@ -949,6 +1315,116 @@ describe("session teardown (ADR 0007 §1)", () => {
 		expect(fixture.backend.enforced).toHaveLength(1);
 		expect(fixture.store.history[0]).toMatchObject({ id: record.id, status: "stopped" });
 	});
+
+	it("dispatches stop before a permanently gated named admission and retains its fence", async () => {
+		vi.useFakeTimers();
+		try {
+			const fixture = makeManager({ teardownGraceMs: 0 });
+			await load(fixture);
+			const active = await fixture.manager.spawn({
+				type: "general-purpose",
+				name: "active",
+				prompt: "work",
+				run_in_background: true,
+			});
+			await settle(fixture.manager);
+			const admissionGate = Promise.withResolvers<void>();
+			fixture.backend.admissionGate = admissionGate.promise;
+			const pendingAdmission = fixture.manager.spawn({
+				type: "general-purpose",
+				name: "pending-admission",
+				prompt: "wait",
+				run_in_background: true,
+			});
+			void pendingAdmission.catch(() => undefined);
+			await settle();
+			const shutdown = fixture.manager.shutdownSession();
+			const failed = expect(shutdown).rejects.toThrow(/admission lock/);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(fixture.backend.stops).toContain("fake-handle-1");
+			await vi.advanceTimersByTimeAsync(5_001);
+			await failed;
+			expect(fixture.manager.get(active.id)).toBeDefined();
+			expect(() => fixture.manager.beginSession()).toThrow(/admissions are unresolved/);
+			admissionGate.resolve();
+			await expect(pendingAdmission).rejects.toThrow(/session changed/);
+			await fixture.manager.shutdownSession();
+			fixture.manager.beginSession();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("times out model admission without allocating a run", async () => {
+		vi.useFakeTimers();
+		try {
+			const fixture = makeManager();
+			await load(fixture);
+			fixture.backend.admissionGate = new Promise<void>(() => {});
+			const admission = fixture.manager.spawn({ type: "general-purpose", prompt: "wait" });
+			const failed = expect(admission).rejects.toThrow(/Backend model admission timed out/);
+			await vi.advanceTimersByTimeAsync(30_001);
+			await failed;
+			expect(fixture.manager.list()).toEqual([]);
+			expect(fixture.backend.launches).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("bounds a permanently gated worktree startup and fences its late launch", async () => {
+		vi.useFakeTimers();
+		try {
+			const worktreeService = new WorktreeService({
+				settings: settings({ worktreeIsolation: true }),
+				tmpRoot: "/tmp",
+				runGit: async () => {
+					throw new Error("unexpected git command");
+				},
+			});
+			const worktreeGate = Promise.withResolvers<{ baseRepo: string; path: string }>();
+			const worktreeStarted = Promise.withResolvers<void>();
+			vi.spyOn(worktreeService, "createForRun").mockImplementation(async () => {
+				worktreeStarted.resolve();
+				return worktreeGate.promise;
+			});
+			const fixture = makeManager({
+				teardownGraceMs: 0,
+				settingsOverrides: { worktreeIsolation: true },
+				worktreeService,
+				files: [
+					{
+						sourcePath: "/fake/isolated.md",
+						filenameStem: "isolated",
+						body: "",
+						frontmatter: { name: "isolated", description: "test", isolation: "worktree" },
+					},
+				],
+			});
+			await load(fixture);
+			const run = await fixture.manager.spawn({
+				type: "isolated",
+				name: "late-startup",
+				prompt: "work",
+				run_in_background: true,
+			});
+			await worktreeStarted.promise;
+			const shutdown = fixture.manager.shutdownSession();
+			const failed = expect(shutdown).rejects.toThrow(/Session shutdown incomplete/);
+			await vi.advanceTimersByTimeAsync(5_001);
+			await failed;
+			expect(fixture.manager.get(run.id)).toMatchObject({ status: "starting", recoveryError: expect.any(String) });
+			expect(fixture.backend.launches).toEqual([]);
+			worktreeGate.resolve({ baseRepo: "/tmp/project", path: "/tmp/held-worktree" });
+			await settle();
+			expect(fixture.backend.launches).toEqual([]);
+			expect(fixture.manager.get(run.id)?.status).toBe("error");
+			await fixture.manager.shutdownSession();
+			fixture.manager.beginSession();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("teammate names (ADR 0007 §2)", () => {
@@ -1308,6 +1784,104 @@ describe("teammate names (ADR 0007 §2)", () => {
 		expect(team.current?.members[0]?.lifecycle).toBe("busy");
 		fixture.backend.complete(fresh.id, "done");
 		await fixture.manager.whenSettled(fresh.id);
+	});
+
+	it("bounds teammate shutdown while startup never returns and preserves the membership fence", async () => {
+		vi.useFakeTimers();
+		try {
+			const fixture = makeManager({ teardownGraceMs: 0 });
+			await load(fixture);
+			let saved: string | undefined;
+			const team = new TeamService({
+				sessionId: "startup-shutdown",
+				store: {
+					teamDir: "/tmp/startup-shutdown-team",
+					readRoster: () => (saved === undefined ? undefined : JSON.parse(saved)),
+					writeRoster: (roster) => {
+						saved = JSON.stringify(roster);
+					},
+				},
+			});
+			team.sessionStart();
+			fixture.manager.setTeamService(team);
+			const gate = Promise.withResolvers<void>();
+			fixture.backend.launchGate = gate.promise;
+			const run = await fixture.manager.spawn({
+				type: "general-purpose",
+				name: "starting",
+				prompt: "work",
+				run_in_background: true,
+			});
+			await settle();
+			const shutdown = fixture.manager.shutdownTeammate("starting");
+			const failed = expect(shutdown).rejects.toThrow(/startup.*timed out/);
+			await vi.advanceTimersByTimeAsync(5_001);
+			await failed;
+			expect(fixture.manager.get(run.id)?.status).toBe("starting");
+			expect(team.current?.members[0]?.operation?.kind).toBe("shutdown");
+			await expect(
+				fixture.manager.spawn({
+					type: "general-purpose",
+					name: "starting",
+					prompt: "replacement",
+				}),
+			).rejects.toThrow(/shutting down/);
+			gate.resolve();
+			await settle();
+			fixture.backend.settleStopped(run.id);
+			await fixture.manager.whenSettled(run.id);
+			await fixture.manager.shutdownTeammate("starting");
+			expect(team.current?.members).toHaveLength(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not remove membership when disposal finishes after its shutdown deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			const fixture = makeManager({ teardownGraceMs: 0 });
+			await load(fixture);
+			let saved: string | undefined;
+			const team = new TeamService({
+				sessionId: "late-disposal",
+				store: {
+					teamDir: "/tmp/late-disposal-team",
+					readRoster: () => (saved === undefined ? undefined : JSON.parse(saved)),
+					writeRoster: (roster) => {
+						saved = JSON.stringify(roster);
+					},
+				},
+			});
+			team.sessionStart();
+			fixture.manager.setTeamService(team);
+			const run = await fixture.manager.spawn({
+				type: "general-purpose",
+				name: "late",
+				prompt: "work",
+				run_in_background: true,
+			});
+			await settle();
+			fixture.backend.complete(run.id, "done");
+			await fixture.manager.whenSettled(run.id);
+			const gate = Promise.withResolvers<void>();
+			const dispose = fixture.backend.dispose.bind(fixture.backend);
+			fixture.backend.dispose = async (handle) => {
+				await gate.promise;
+				await dispose(handle);
+			};
+			const shutdown = fixture.manager.shutdownTeammate("late");
+			const failed = expect(shutdown).rejects.toThrow(/Resource cleanup.*timed out/);
+			await vi.advanceTimersByTimeAsync(5_001);
+			await failed;
+			gate.resolve();
+			await settle();
+			expect(team.current?.members).toHaveLength(1);
+			await fixture.manager.shutdownTeammate("late");
+			expect(team.current?.members).toHaveLength(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("enforces verified termination when cooperative stop never resolves", async () => {
@@ -1709,12 +2283,14 @@ describe("teammate names (ADR 0007 §2)", () => {
 			});
 			team.sessionStart();
 			team.ensureIdentity({ name: "worker", type: "general-purpose" });
+			const membershipId = team.current?.members[0]?.membershipId;
+			if (!membershipId) throw new Error("Missing worker membership");
 			const dir = mkdtempSync(join(tmpdir(), `legacy-task-claim-${status}-`));
 			const leadBoard = new TaskBoardService({ teamDir: dir, self: "lead" });
 			const workerBoard = new TaskBoardService({
 				teamDir: dir,
 				self: "worker",
-				selfMembershipId: team.current?.members[0]?.membershipId,
+				selfMembershipId: membershipId,
 			});
 			const task = leadBoard.create({
 				title: `Legacy ${status} claim`,
@@ -1761,6 +2337,7 @@ describe("teammate names (ADR 0007 §2)", () => {
 			team.sessionStart();
 			team.ensureIdentity({ name: "worker", type: "general-purpose" });
 			const membershipId = team.current?.members[0]?.membershipId;
+			if (!membershipId) throw new Error("Missing worker membership");
 			const dir = mkdtempSync(join(tmpdir(), "legacy-task-verified-"));
 			const leadBoard = new TaskBoardService({ teamDir: dir, self: "lead" });
 			const workerBoard = new TaskBoardService({ teamDir: dir, self: "worker", selfMembershipId: membershipId });
@@ -1828,8 +2405,29 @@ describe("teammate names (ADR 0007 §2)", () => {
 		await fixture.manager.whenSettled(active.id);
 	});
 
-	it("shutdown removes a membership and permits a new identity to reuse the alias", async () => {
+	it("shutdown removes a membership and permits a new identity to reuse the alias", async ({ onTestFailed }) => {
 		const fixture = makeManager();
+		const started = performance.now();
+		let phase = "load";
+		const spans: Array<{ phase: string; elapsedMs: number }> = [];
+		const mark = (next: string) => {
+			spans.push({ phase, elapsedMs: performance.now() - started });
+			phase = next;
+		};
+		onTestFailed(() =>
+			console.error(
+				"[alias shutdown diagnostic]",
+				JSON.stringify({
+					phase,
+					elapsedMs: performance.now() - started,
+					spans,
+					launches: fixture.backend.launches.map(({ runId }) => ({
+						runId,
+						status: fixture.manager.get(runId)?.status,
+					})),
+				}),
+			),
+		);
 		await load(fixture);
 		const savedBySession = new Map<string, string>();
 		const makeTeam = (sessionId: string) =>
@@ -1849,6 +2447,7 @@ describe("teammate names (ADR 0007 §2)", () => {
 		const oldTeam = makeTeam("session-old");
 		oldTeam.sessionStart();
 		fixture.manager.setTeamService(oldTeam);
+		mark("spawn-original");
 		const original = await fixture.manager.spawn({
 			type: "general-purpose",
 			name: "reusable",
@@ -1857,8 +2456,11 @@ describe("teammate names (ADR 0007 §2)", () => {
 		});
 		await settle(fixture.manager);
 		fixture.backend.complete(original.id, "done");
+		mark("settle-original");
 		await fixture.manager.whenSettled(original.id);
+		mark("shutdown-original");
 		await fixture.manager.shutdownTeammate("reusable");
+		mark("spawn-same-session");
 		const sameSessionReuse = await fixture.manager.spawn({
 			type: "general-purpose",
 			name: "reusable",
@@ -1867,13 +2469,18 @@ describe("teammate names (ADR 0007 §2)", () => {
 		});
 		await settle(fixture.manager);
 		fixture.backend.complete(sameSessionReuse.id, "new membership done");
+		mark("settle-same-session");
 		await fixture.manager.whenSettled(sameSessionReuse.id);
+		mark("shutdown-same-session");
 		await fixture.manager.shutdownTeammate("reusable");
+		mark("session-shutdown");
 		await fixture.manager.shutdownSession();
+		mark("new-session-setup");
 		fixture.manager.beginSession();
 		const newTeam = makeTeam("session-new");
 		newTeam.sessionStart();
 		fixture.manager.setTeamService(newTeam);
+		mark("spawn-new-session");
 		const reused = await fixture.manager.spawn({
 			type: "general-purpose",
 			name: "reusable",
@@ -1882,7 +2489,9 @@ describe("teammate names (ADR 0007 §2)", () => {
 		});
 		await settle(fixture.manager);
 		fixture.backend.complete(reused.id, "new team done");
+		mark("settle-new-session");
 		await fixture.manager.whenSettled(reused.id);
+		mark("done");
 	});
 
 	it("fresh context verifies disposal and purges only after a settled child closes", async () => {
@@ -2356,11 +2965,11 @@ describe("AgentManager dispose", () => {
 			const run = await spawnBg(fixture.manager);
 			await settle();
 			fixture.backend.stop = async () => new Promise<boolean>(() => {});
-			if (mode === "unavailable") fixture.backend.enforceTerminate = undefined;
+			if (mode === "unavailable") delete fixture.backend.enforceTerminate;
 			else fixture.backend.enforceTerminateError = new Error("exit unverified");
 			await expect(fixture.manager.dispose()).rejects.toThrow(/shutdown incomplete/i);
 			expect(fixture.manager.get(run.id)?.status).toBe("running");
-			expect(fixture.store.registry[0]?.handle).toBeDefined();
+			expect(fixture.store.registry[0]).toMatchObject({ handle: expect.any(Object) });
 			expect(fixture.store.history).toEqual([]);
 			expect(fixture.backend.disposeAttempts).toEqual([]);
 		},
@@ -2476,7 +3085,7 @@ describe("AgentManager hard time budgets", () => {
 			expect(fixture.backend.enforced).toHaveLength(1);
 			if (fails) {
 				expect(fixture.manager.get(run.id)?.status).toBe("starting");
-				expect(fixture.store.registry[0]?.handle).toBeDefined();
+				expect(fixture.store.registry[0]).toMatchObject({ handle: expect.any(Object) });
 				expect(fixture.store.history).toEqual([]);
 			} else expect(fixture.manager.get(run.id)?.status).toBe("stopped");
 		},
@@ -2530,7 +3139,7 @@ describe("AgentManager hard time budgets", () => {
 		preservation.resolve();
 		await fixture.manager.whenSettled(run.id);
 		expect(fixture.manager.get(run.id)).toMatchObject({ status: "completed", result: "native result" });
-		expect(fixture.store.registry[0]?.handle).toBeDefined();
+		expect(fixture.store.registry[0]).toMatchObject({ handle: expect.any(Object) });
 		expect(fixture.manager.teammateStatus("delayed-loss")).toMatchObject({
 			availability: "unavailable",
 			recoveryError: expect.stringContaining("termination unverified"),
@@ -2558,7 +3167,7 @@ describe("AgentManager hard time budgets", () => {
 		await advance(3_000);
 		expect(fixture.manager.get(run.id)).toMatchObject({ status: "completed", result: "native result" });
 		expect(fixture.manager.teammateStatus("uncertain-loss")?.availability).toBe("unavailable");
-		expect(fixture.store.registry[0]?.handle).toBeDefined();
+		expect(fixture.store.registry[0]).toMatchObject({ handle: expect.any(Object) });
 	});
 
 	it("reconciles enforcement resource loss even when native settlement wins during termination", async () => {
@@ -2833,6 +3442,7 @@ describe("AgentManager hard time budgets", () => {
 		expect(fixture.backend.enforced).toHaveLength(1);
 
 		const settled = await fixture.manager.whenSettled(id);
+		if (!settled) throw new Error("Missing settled run");
 		expect(settled.status).toBe("stopped");
 		expect(settled.budgetExhausted).toBe("timeout");
 		expect(settled.budgetSeconds).toBe(1);
@@ -2887,7 +3497,7 @@ describe("AgentManager hard time budgets", () => {
 	it("backends without the enforcement port keep cooperative-only semantics", async () => {
 		const fixture = timedManager();
 		await load(fixture);
-		fixture.backend.enforceTerminate = undefined;
+		delete fixture.backend.enforceTerminate;
 
 		const record = await fixture.manager.spawn({ type: "general-purpose", prompt: "work", timeout: 1 });
 		const id = record.id;
@@ -2919,6 +3529,7 @@ describe("AgentManager hard time budgets", () => {
 
 		expect(fixture.backend.enforced).toHaveLength(1);
 		const settled = await fixture.manager.whenSettled(id);
+		if (!settled) throw new Error("Missing settled run");
 		expect(settled.status).toBe("stopped");
 		expect(settled.budgetExhausted).toBe("timeout");
 	});
@@ -3058,13 +3669,14 @@ describe("AgentManager hard time budgets", () => {
 		// history row replays as explicitly unlimited.
 		const later = makeManager({
 			settingsOverrides: { defaultTimeout: 999, defaultIdleTimeout: 999 },
+			idFactory: () => "cold-resumed-run",
 			now: () => clock,
 			store: first.store,
 		});
 		await load(later);
 
 		const resumed = await later.manager.resume(original.id, "continue");
-		await settle(later, 20);
+		await settle(later.manager, 20);
 		expect(resumed.budgetTimeout).toBe(0);
 		expect(resumed.budgetIdleTimeout).toBe(0);
 		// Clocks live on the launched run, not on the pre-start clone.

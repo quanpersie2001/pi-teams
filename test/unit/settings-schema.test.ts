@@ -56,6 +56,18 @@ describe("settings schema", () => {
 		});
 	});
 
+	it("validates decimal costs and bounded next-session resource policies", () => {
+		expect(parseSettingText(spec("limits.maxCost"), "0.25")).toEqual({ ok: true, value: 0.25 });
+		expect(parseSettingText(spec("limits.maxCost"), "NaN").ok).toBe(false);
+		expect(parseSettingText(spec("limits.maxCost"), "-1").ok).toBe(false);
+		expect(parseSettingText(spec("limits.reservationRetries"), "4").ok).toBe(false);
+		expect(parseSettingText(spec("cleanup.debugRetentionSeconds"), "604801").ok).toBe(false);
+		expect(parseSettingText(spec("tracing.maxRecords"), "4097").ok).toBe(false);
+		expect(parseSettingText(spec("limits.maxRuns"), "9".repeat(100)).ok).toBe(false);
+		for (const entry of SETTING_SPECS.filter((entry) => ["limits", "cleanup", "tracing"].includes(entry.path[0] ?? "")))
+			expect(entry.restart).toBe(true);
+	});
+
 	it("never offers a scope-broadening choice to a project file", () => {
 		expect(projectChoices(spec("peers.scope")).map((choice) => choice.value)).toEqual(["project"]);
 		// peers.policy is global-only: no choice survives and the key is filtered out of project menus.

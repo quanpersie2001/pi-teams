@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +28,25 @@ async function flush(): Promise<void> {
 function finish(board: TaskBoardService, id: string): void {
 	board.update({ id, status: "in_progress" });
 	board.update({ id, status: "completed" });
+}
+async function awaitNativeTaskWatch(
+	board: TaskBoardService,
+	taskId: string,
+	callbackCount: () => number,
+): Promise<void> {
+	const file = join(board.taskDir, `${taskId}.json`);
+	const validTask = readFileSync(file, "utf8");
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const before = callbackCount();
+		writeFileSync(file, validTask);
+		try {
+			await vi.waitFor(() => expect(callbackCount()).toBeGreaterThan(before), { timeout: 250, interval: 10 });
+			return;
+		} catch (error) {
+			if (attempt === 2) throw error;
+		}
+	}
+	throw new Error("Native task-board watcher did not deliver a readiness callback");
 }
 function executor(fn: (id: string, input: unknown) => Promise<unknown>) {
 	return { execute: vi.fn(fn) } as unknown as TaskExecutionServiceType;
@@ -159,6 +178,9 @@ describe("TaskAutomationService", () => {
 			if (board.get(prerequisite.id)?.status === "completed") completionObservedWithLock = existsSync(lockPath);
 		});
 		disposables.push(unwatch);
+		await awaitNativeTaskWatch(board, prerequisite.id, () => watchNotifications);
+		watchNotifications = 0;
+		completionObservedWithLock = false;
 		const script = [
 			"const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');",
 			"const [dir,id]=process.argv.slice(-2),lock=path.join(dir,'board.lock');",
@@ -194,6 +216,7 @@ describe("TaskAutomationService", () => {
 
 	it("detects a newly created-and-completed peer prerequisite after coalesced filesystem events", async () => {
 		const parent = createBoard();
+		const readinessTask = parent.create({ title: "Watcher readiness fixture" });
 		const peer = new TaskBoardService({
 			teamDir: root as string,
 			self: "worker",
@@ -202,6 +225,13 @@ describe("TaskAutomationService", () => {
 		});
 		const run = executor(async () => ({}));
 		automate(parent, run, true);
+		let uiNotifications = 0;
+		const unwatch = parent.watch(() => {
+			uiNotifications += 1;
+		});
+		disposables.push(unwatch);
+		await awaitNativeTaskWatch(parent, readinessTask.id, () => uiNotifications);
+		uiNotifications = 0;
 		const prerequisite = peer.create({ title: "Burst prerequisite" });
 		const dependent = peer.create({
 			title: "Burst dependent",
@@ -235,6 +265,8 @@ describe("TaskAutomationService", () => {
 			uiNotifications += 1;
 		});
 		disposables.push(unwatchUi);
+		await awaitNativeTaskWatch(parent, prerequisite.id, () => uiNotifications);
+		uiNotifications = 0;
 		peer.update({ id: prerequisite.id, status: "in_progress" });
 		peer.update({ id: prerequisite.id, status: "completed" });
 		await vi.waitFor(() => expect(run.execute).toHaveBeenCalledTimes(1));
@@ -242,13 +274,15 @@ describe("TaskAutomationService", () => {
 		expect(uiNotifications).toBeGreaterThan(0);
 
 		service.dispose();
+		uiNotifications = 0;
 		const another = parent.create({ title: "Second peer prerequisite" });
 		parent.create({ title: "Second dependent", dependencies: [another.id], executionPlan: { type: "reviewer" } });
+		await awaitNativeTaskWatch(parent, another.id, () => uiNotifications);
+		uiNotifications = 0;
 		peer.update({ id: another.id, status: "in_progress" });
 		peer.update({ id: another.id, status: "completed" });
-		await new Promise((resolve) => setTimeout(resolve, 30));
+		await vi.waitFor(() => expect(uiNotifications).toBeGreaterThan(0));
 		expect(run.execute).toHaveBeenCalledTimes(1);
-		expect(uiNotifications).toBeGreaterThan(1);
 		unwatchUi();
 	});
 
@@ -509,13 +543,20 @@ describe("TaskAutomationService", () => {
 		});
 		disposables.push(unwatch);
 		const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-		const malformed = join(board.taskDir, "malformed.json");
-		writeFileSync(malformed, "{");
-		await vi.waitFor(() => expect(warning).toHaveBeenCalled());
-		expect(uiNotifications).toBeGreaterThan(0);
-		expect(existsSync(malformed)).toBe(true);
-		expect(run.execute).not.toHaveBeenCalled();
-		warning.mockRestore();
+		try {
+			const readinessTask = board.create({ title: "Watcher readiness" });
+			await awaitNativeTaskWatch(board, readinessTask.id, () => uiNotifications);
+			uiNotifications = 0;
+
+			const malformed = join(board.taskDir, "malformed.json");
+			writeFileSync(malformed, "{");
+			await vi.waitFor(() => expect(warning).toHaveBeenCalled());
+			expect(uiNotifications).toBeGreaterThan(0);
+			expect(existsSync(malformed)).toBe(true);
+			expect(run.execute).not.toHaveBeenCalled();
+		} finally {
+			warning.mockRestore();
+		}
 	});
 
 	it("cancels queued work on disposal and defers launch until the completion write returns", async () => {

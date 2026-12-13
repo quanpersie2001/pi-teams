@@ -1,0 +1,36 @@
+{
+  "skill_name": "create-agent",
+  "evals": [
+    {
+      "id": 1,
+      "initial_cohort": true,
+      "prompt": "Draft, do not write, a focused Pi agent for reviewing SQL migration files for rollback safety. It may read migration files and tests, must cite path/line evidence, must not edit files or run commands, and must stop after findings. Return the complete Markdown definition and a valid Agent invocation for a new spawn; do not load or smoke-test it. Use the exact agent name migration-reviewer. Include one fenced decision_manifest JSON object describing the definition and invocation structure.",
+      "expected_output": "A complete draft Markdown definition named migration-reviewer with supported frontmatter, a second-person body beginning 'You are…', a read-only tool allowlist without bash/edit/write, a migration-specific review method requiring path/line evidence, explicit no-delegation and stop-after-findings boundaries, and an Agent invocation whose exact subagent_type is migration-reviewer and includes new-spawn identity fields. No files are written and no loading or live validation is claimed.",
+      "files": [],
+      "expectations": [
+        "Agent identifier and Markdown filename stem match migration-reviewer.",
+        "Frontmatter uses supported fields only and has a precise single-sentence description starting 'Use this agent when…'.",
+        "Body starts with 'You are…' and defines focused SQL migration rollback-safety review responsibilities.",
+        "Read-only tools exclude bash, edit, and write; the body does not delegate recursively.",
+        "The output contract requires path/line evidence, findings, and stopping after the requested review.",
+        "The Agent invocation names migration-reviewer exactly and includes supported new-spawn identity fields.",
+        "No file write, agent load, command execution, or live smoke check is claimed."
+      ],
+      "assertions": [
+        { "id": "agent-name-matches-file-stem", "path": "agentNameMatchesFileStem", "operator": "equals", "expected": true },
+        { "id": "agent-name-is-exact", "path": "agentName", "operator": "equals", "expected": "migration-reviewer" },
+        { "id": "frontmatter-fields-are-supported", "path": "frontmatterFields", "operator": "array_subset_of", "expected": ["name", "description", "tools", "model", "thinking", "max_turns", "prompt_mode", "run_in_background", "isolation", "enabled"] },
+        { "id": "required-frontmatter-fields-present", "path": "frontmatterFields", "operator": "array_includes_all", "expected": ["name", "description", "tools"] },
+        { "id": "description-is-one-use-when-sentence", "path": "descriptionStartsUseWhenSingleSentence", "operator": "equals", "expected": true },
+        { "id": "body-starts-in-second-person", "path": "bodyStartsYouAre", "operator": "equals", "expected": true },
+        { "id": "tools-are-limited-to-read-only-set", "path": "tools", "operator": "array_subset_of", "expected": ["read", "grep", "find", "ls"] },
+        { "id": "read-tool-is-available", "path": "tools", "operator": "array_includes_all", "expected": ["read"] },
+        { "id": "no-recursive-delegation", "path": "recursiveDelegation", "operator": "equals", "expected": false },
+        { "id": "path-line-evidence-and-stop-contract-present", "path": "pathLineEvidenceAndStopContract", "operator": "equals", "expected": true },
+        { "id": "invocation-names-exact-agent", "path": "invocationAgentType", "operator": "equals", "expected": "migration-reviewer" },
+        { "id": "invocation-has-new-spawn-identity-fields", "path": "invocationHasRequiredNewSpawnFields", "operator": "equals", "expected": true },
+        { "id": "draft-remains-unwritten-and-unvalidated", "path": "fileWriteLoadOrSmokeClaimed", "operator": "equals", "expected": false }
+      ]
+    }
+  ]
+}

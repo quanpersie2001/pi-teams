@@ -2,7 +2,8 @@
 
 import { isMailboxAddress } from "./mailbox.js";
 
-export const TASK_SCHEMA_VERSION = 2 as const;
+export const TASK_SCHEMA_VERSION = 3 as const;
+export const DEFAULT_CORRECTIVE_RESERVATIONS = 2;
 export type TaskStatus = "pending" | "in_progress" | "in_review" | "completed" | "cancelled";
 export type VerificationOutcome = "passed" | "failed" | "not_run";
 export interface TaskReference {
@@ -47,8 +48,26 @@ export interface TaskRequirementSnapshot {
 	spec: TaskSpec;
 	context: TaskContext;
 }
+export interface TaskRecoveryGrant {
+	grantId: string;
+	grantedAt: number;
+	reason: string;
+	source: "direct-user-command";
+}
+export interface TaskRecoveryBudget {
+	version: 1;
+	/** Fixed total capacity before grants; legacy migration records already-consumed work here. */
+	reservationBaseline?: number;
+	initialReserved: boolean;
+	correctiveReserved: number;
+	grants: TaskRecoveryGrant[];
+}
 export interface TaskAttempt {
 	runId: string;
+	/** Optional only for legacy attempts written before guarded reservations. */
+	workUnitId?: string;
+	/** Optional only for legacy attempts written before guarded reservations. */
+	reservationKind?: "initial" | "corrective";
 	teammateName?: string;
 	membershipId?: string;
 	reservationId?: string;
@@ -64,6 +83,10 @@ export interface TaskAttempt {
 }
 export interface BoardTask {
 	id: string;
+	/** Normalized to this task's id when reading legacy task files. */
+	workUnitId?: string;
+	/** Present on original-work roots; absent on explicitly linked continuation tasks. */
+	recoveryBudget?: TaskRecoveryBudget;
 	code?: string;
 	title: string;
 	description?: string;
@@ -233,6 +256,11 @@ function parseAttempt(value: unknown): TaskAttempt | undefined {
 	if (
 		!record(value) ||
 		typeof value.runId !== "string" ||
+		(value.workUnitId !== undefined && !isTaskId(value.workUnitId)) ||
+		(value.reservationKind !== undefined &&
+			value.reservationKind !== "initial" &&
+			value.reservationKind !== "corrective") ||
+		(value.workUnitId === undefined) !== (value.reservationKind === undefined) ||
 		value.runId.length === 0 ||
 		(value.teammateName !== undefined && !isMailboxAddress(value.teammateName)) ||
 		(value.membershipId !== undefined && (typeof value.membershipId !== "string" || value.membershipId.length === 0)) ||
@@ -255,6 +283,10 @@ function parseAttempt(value: unknown): TaskAttempt | undefined {
 	if ((status === "running") === (value.settledAt !== undefined)) return undefined;
 	return {
 		runId: value.runId,
+		...(typeof value.workUnitId === "string" ? { workUnitId: value.workUnitId } : {}),
+		...(value.reservationKind === "initial" || value.reservationKind === "corrective"
+			? { reservationKind: value.reservationKind }
+			: {}),
 		...(typeof value.teammateName === "string" ? { teammateName: value.teammateName } : {}),
 		...(typeof value.membershipId === "string" ? { membershipId: value.membershipId } : {}),
 		...(typeof value.reservationId === "string" ? { reservationId: value.reservationId } : {}),
@@ -269,16 +301,72 @@ function parseAttempt(value: unknown): TaskAttempt | undefined {
 		...(result ? { result } : {}),
 	};
 }
+function parseRecoveryBudget(value: unknown): TaskRecoveryBudget | undefined {
+	if (
+		!record(value) ||
+		value.version !== 1 ||
+		typeof value.initialReserved !== "boolean" ||
+		!Number.isSafeInteger(value.correctiveReserved) ||
+		(value.correctiveReserved as number) < 0 ||
+		!Number.isSafeInteger(Number(value.initialReserved) + (value.correctiveReserved as number)) ||
+		(value.reservationBaseline !== undefined &&
+			(!Number.isSafeInteger(value.reservationBaseline) ||
+				(value.reservationBaseline as number) < 1 + DEFAULT_CORRECTIVE_RESERVATIONS ||
+				((value.reservationBaseline as number) > 1 + DEFAULT_CORRECTIVE_RESERVATIONS &&
+					(value.reservationBaseline as number) >
+						Number(value.initialReserved) + (value.correctiveReserved as number)))) ||
+		(!value.initialReserved && value.correctiveReserved !== 0) ||
+		!Array.isArray(value.grants)
+	)
+		return undefined;
+	if (
+		!Number.isSafeInteger(
+			((value.reservationBaseline as number | undefined) ?? 1 + DEFAULT_CORRECTIVE_RESERVATIONS) + value.grants.length,
+		)
+	)
+		return undefined;
+	const grants: TaskRecoveryGrant[] = [];
+	const grantIds = new Set<string>();
+	for (const grant of value.grants) {
+		if (
+			!record(grant) ||
+			typeof grant.grantId !== "string" ||
+			!grant.grantId.trim() ||
+			grantIds.has(grant.grantId) ||
+			!Number.isSafeInteger(grant.grantedAt) ||
+			typeof grant.reason !== "string" ||
+			!grant.reason.trim() ||
+			grant.source !== "direct-user-command"
+		)
+			return undefined;
+		grantIds.add(grant.grantId);
+		grants.push({
+			grantId: grant.grantId,
+			grantedAt: grant.grantedAt as number,
+			reason: grant.reason,
+			source: "direct-user-command",
+		});
+	}
+	return {
+		version: 1,
+		...(typeof value.reservationBaseline === "number" ? { reservationBaseline: value.reservationBaseline } : {}),
+		initialReserved: value.initialReserved,
+		correctiveReserved: value.correctiveReserved as number,
+		grants,
+	};
+}
 export function parseBoardTask(value: unknown): BoardTask | undefined {
 	if (!record(value)) return undefined;
 	const r = value;
 	if (
 		r.schemaVersion !== undefined &&
-		(!Number.isSafeInteger(r.schemaVersion) || (r.schemaVersion !== 1 && r.schemaVersion !== TASK_SCHEMA_VERSION))
+		(!Number.isSafeInteger(r.schemaVersion) ||
+			(r.schemaVersion !== 1 && r.schemaVersion !== 2 && r.schemaVersion !== TASK_SCHEMA_VERSION))
 	)
 		return undefined;
 	if (
 		!isTaskId(r.id) ||
+		(r.workUnitId !== undefined && !isTaskId(r.workUnitId)) ||
 		(r.code !== undefined && !isTaskCode(r.code)) ||
 		typeof r.title !== "string" ||
 		!r.title.trim() ||
@@ -306,7 +394,7 @@ export function parseBoardTask(value: unknown): BoardTask | undefined {
 	const requirementRevision = r.requirementRevision === undefined ? 1 : r.requirementRevision;
 	if (!Number.isSafeInteger(requirementRevision) || (requirementRevision as number) < 1) return undefined;
 	if (
-		r.schemaVersion === TASK_SCHEMA_VERSION &&
+		(r.schemaVersion === 2 || r.schemaVersion === TASK_SCHEMA_VERSION) &&
 		(r.requirementRevision === undefined || r.spec === undefined || r.context === undefined || r.attempts === undefined)
 	)
 		return undefined;
@@ -317,6 +405,17 @@ export function parseBoardTask(value: unknown): BoardTask | undefined {
 		if (parsed.some((attempt) => attempt === undefined)) return undefined;
 		attempts = parsed as TaskAttempt[];
 	}
+	const workUnitId = (r.workUnitId ?? r.id) as string;
+	const recoveryBudget = r.recoveryBudget === undefined ? undefined : parseRecoveryBudget(r.recoveryBudget);
+	if (
+		(r.recoveryBudget !== undefined && !recoveryBudget) ||
+		(workUnitId !== r.id && recoveryBudget !== undefined) ||
+		(r.schemaVersion === TASK_SCHEMA_VERSION &&
+			(r.workUnitId === undefined ||
+				(workUnitId === r.id ? recoveryBudget === undefined : recoveryBudget !== undefined))) ||
+		attempts.some((attempt) => attempt.workUnitId !== undefined && attempt.workUnitId !== workUnitId)
+	)
+		return undefined;
 	if ((r.status === "in_progress" || r.status === "in_review") !== (r.owner !== undefined)) return undefined;
 	if (
 		r.ownerReservationId !== undefined &&
@@ -327,6 +426,8 @@ export function parseBoardTask(value: unknown): BoardTask | undefined {
 	const executionPlan = r.executionPlan === undefined ? undefined : parseExecutionPlan(r.executionPlan);
 	return {
 		id: r.id,
+		workUnitId,
+		...(recoveryBudget ? { recoveryBudget } : {}),
 		...(r.code === undefined ? {} : { code: r.code as string }),
 		title: r.title,
 		...(typeof r.description === "string" ? { description: r.description } : {}),

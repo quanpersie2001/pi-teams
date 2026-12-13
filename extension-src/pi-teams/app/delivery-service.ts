@@ -73,7 +73,18 @@ export interface CompletionNotification {
  * custom message into the current conversation; stale-context failures must
  * propagate so the service can record suppression without breaking settlement.
  */
+/** Throw only when the transport proves rejection happened before acceptance. */
+export class NotificationNotAcceptedError extends Error {
+	constructor(message = "Notification rejected before acceptance") {
+		super(message);
+		this.name = "NotificationNotAcceptedError";
+	}
+}
+
+const NOTIFICATION_RETRY_DELAYS_MS = [100, 250] as const;
+
 export interface DeliveryHost {
+	/** Generic throws have ambiguous acceptance and are never automatically retried. */
 	sendNotification(notification: CompletionNotification): void;
 	/** Live conversation state; undefined = headless/no session manager. */
 	currentSession(): SessionSnapshot | undefined;
@@ -227,6 +238,7 @@ export class DeliveryService {
 	private readonly unsubscribe: () => void;
 	private readonly now: () => number;
 	private readonly queue: CompletionQueue;
+	private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
 	private switchCount = 0;
 
 	constructor(
@@ -258,12 +270,14 @@ export class DeliveryService {
 	 */
 	handleSessionSwitch(): void {
 		this.switchCount += 1;
-		this.queue.clear();
+		this.clearPending();
 	}
 
 	/** Drop queued conversation notifications at the end of an owning session. */
 	clearPending(): void {
 		this.queue.clear();
+		for (const timer of this.retryTimers) clearTimeout(timer);
+		this.retryTimers.clear();
 	}
 
 	/** Successful background Agent tool launches in the current model turn. */
@@ -278,7 +292,7 @@ export class DeliveryService {
 
 	dispose(): void {
 		this.unsubscribe();
-		this.queue.clear();
+		this.clearPending();
 	}
 
 	// -- internals -----------------------------------------------------------------
@@ -298,13 +312,15 @@ export class DeliveryService {
 		this.queue.add(event);
 	}
 
-	private deliver(events: AgentLifecycleEvent[]): void {
+	private deliver(events: AgentLifecycleEvent[], retry = 0): void {
 		const notifications: CompletionNotification[] = [];
+		const eligibleEvents: AgentLifecycleEvent[] = [];
 		const accepted: Array<(reason: string) => void> = [];
 		for (const event of events) {
 			const notification = this.prepare(event);
 			if (notification) {
 				notifications.push(notification.notification);
+				eligibleEvents.push(event);
 				accepted.push(notification.markDelivered);
 			}
 		}
@@ -314,8 +330,27 @@ export class DeliveryService {
 			if (!first) return;
 			this.host.sendNotification(others.length > 0 ? { ...first, others } : first);
 		} catch (error) {
-			for (const mark of accepted) mark(isStaleExtensionCtxError(error) ? "stale-ctx-swallowed" : "send-failed");
-			if (!isStaleExtensionCtxError(error)) {
+			const stale = isStaleExtensionCtxError(error);
+			const delay = NOTIFICATION_RETRY_DELAYS_MS[retry];
+			if (!stale && error instanceof NotificationNotAcceptedError && delay !== undefined) {
+				for (const mark of accepted) mark("retry-scheduled:not-accepted");
+				const timer = setTimeout(() => {
+					this.retryTimers.delete(timer);
+					// Rebuild against current consumption/session/branch guards on every attempt.
+					this.deliver(eligibleEvents, retry + 1);
+				}, delay);
+				this.retryTimers.add(timer);
+				return;
+			}
+			for (const mark of accepted)
+				mark(
+					stale
+						? "stale-ctx-swallowed"
+						: error instanceof NotificationNotAcceptedError
+							? "retry-exhausted"
+							: "send-failed",
+				);
+			if (!stale) {
 				console.warn(
 					`[pi-teams] delivery of agents ${notifications.map((item) => item.agentId).join(", ")} failed: ${String(error)}`,
 				);

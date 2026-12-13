@@ -358,6 +358,39 @@ describe("process launcher lifecycle safety", () => {
 		await expect(headless.available()).resolves.toBe(true);
 	});
 
+	it("recovers a headless receipt only after read-only birth and owner verification", async () => {
+		let birth = "original-birth";
+		let owner = "original-owner";
+		const commands: string[] = [];
+		const headless = createProcessLaunchers({
+			platform: "linux",
+			runner: {
+				run: async (command, args) => {
+					commands.push(command);
+					return { stdout: args.includes("lstart=") ? birth : owner, stderr: "" };
+				},
+			},
+		}).find((candidate) => candidate.kind === "headless");
+		if (!headless) throw new Error("headless launcher is missing");
+		const handle = {
+			kind: "headless" as const,
+			childId: "recovery",
+			pid: 12345,
+			identity: { startTime: birth, ownerToken: owner },
+		};
+		await expect(headless.recoverForCleanup?.({ kind: "headless", childId: handle.childId })).resolves.toBeUndefined();
+		expect(commands).toEqual([]);
+		const recovered = await headless.recoverForCleanup?.(handle);
+		expect(recovered).toEqual(handle);
+		expect(recovered).not.toBe(handle);
+		expect(recovered?.identity).not.toBe(handle.identity);
+		birth = "reused-pid";
+		await expect(headless.recoverForCleanup?.(handle)).resolves.toBeUndefined();
+		birth = handle.identity.startTime;
+		owner = "foreign-owner";
+		await expect(headless.recoverForCleanup?.(handle)).resolves.toBeUndefined();
+		expect(commands.every((command) => command === "ps")).toBe(true);
+	});
 	it("treats a headless child already gone after shutdown as successfully terminated", async () => {
 		const runDir = mkdtempSync(join(tmpdir(), "pi-process-launcher-"));
 		tempDirs.push(runDir);
@@ -447,6 +480,19 @@ describe("process launcher lifecycle safety", () => {
 		expect(handle.kind).toBe("headless");
 		expect(handle.pid).toBe(windowsDeadPid);
 		expect(handle.identity).toEqual({ creationDate: windowsCreationDate, ownerToken });
+		await expect(
+			harness.launcher.recoverForCleanup?.({ kind: "headless", childId: handle.childId }),
+		).resolves.toBeUndefined();
+		expect(harness.taskkill).toEqual([]);
+		const recovered = await harness.launcher.recoverForCleanup?.(handle);
+		expect(recovered).toEqual(handle);
+		expect(recovered).not.toBe(handle);
+		await expect(
+			harness.launcher.recoverForCleanup?.({
+				...handle,
+				identity: { ...handle.identity, creationDate: "foreign-birth" },
+			}),
+		).resolves.toBeUndefined();
 		expect(harness.spawnedArgv().slice(-2)).toEqual(["--launch-owner", ownerToken]);
 		expect(harness.spawnedOwnerEnv()).toBe(ownerToken);
 		expect(harness.taskkill).toEqual([]);

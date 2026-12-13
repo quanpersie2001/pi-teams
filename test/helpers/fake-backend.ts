@@ -36,9 +36,7 @@ export class FakeBackend implements AgentExecutionBackend {
 	enforceTerminateError: Error | undefined;
 	enforceTerminateStatus: BackendStatus | undefined;
 	/** Disable to simulate a backend without the enforcement capability. */
-	enforceTerminate: ((handle: AgentBackendHandle, graceMs: number) => Promise<BackendStatus>) | undefined = async (
-		handle,
-	) => {
+	enforceTerminate?: (handle: AgentBackendHandle, graceMs: number) => Promise<BackendStatus> = async (handle) => {
 		this.enforced.push(handle.handle);
 		if (this.enforceTerminateError) throw this.enforceTerminateError;
 		return this.enforceTerminateStatus ?? { state: "stopped" };
@@ -107,7 +105,7 @@ export class FakeBackend implements AgentExecutionBackend {
 			description: "resumed run",
 			prompt: input.prompt,
 			systemPrompt: "",
-			promptMode: "text",
+			promptMode: "replace",
 			cwd: input.cwd,
 			configCwd: input.cwd,
 			background: input.background,
@@ -244,7 +242,7 @@ export class FakeBackend implements AgentExecutionBackend {
 			execution: "running",
 			currentRunId: runId,
 			seq,
-			transcript: { items: [...items], cursor: items.length },
+			transcript: { items: [...items], cursor: items.length, offset: 0, truncated: false },
 		};
 		for (const listener of [...(this.focusListeners.get(runId) ?? [])]) listener(state);
 	}

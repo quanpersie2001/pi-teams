@@ -54,6 +54,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Load and reload the packed parent extension
+        run: npm run package:smoke
+
       - name: Check Windows package resolution and headless availability
         run: npx vitest run test/integration/packaged-child-resolution.test.ts test/unit/process-launchers.test.ts -t "loads child and native UI|reports headless availability"
 

@@ -40,6 +40,27 @@ describe("mergeSettings", () => {
 		});
 	});
 
+	it("merges partial resource/cleanup/trace groups without losing global siblings", () => {
+		expect(
+			mergeSettings(
+				{
+					limits: { maxTokens: 1000, maxCost: 2, reservationRetries: 1 },
+					cleanup: { debugRetentionSeconds: 60, maxDebugBytes: 1000 },
+					tracing: { enabled: true, maxRecords: 100, retentionSeconds: 60 },
+				},
+				{
+					limits: { maxCost: 0.5 },
+					cleanup: { maxDebugBytes: 2000 },
+					tracing: { maxRecords: 200 },
+				},
+			),
+		).toMatchObject({
+			limits: { maxTokens: 1000, maxCost: 0.5, reservationRetries: 1 },
+			cleanup: { debugRetentionSeconds: 60, maxDebugBytes: 2000 },
+			tracing: { enabled: true, maxRecords: 200, retentionSeconds: 60 },
+		});
+	});
+
 	it("treats non-object input as empty on either level", () => {
 		expect(mergeSettings(undefined, null)).toEqual({});
 		expect(mergeSettings("nope", undefined)).toEqual({});

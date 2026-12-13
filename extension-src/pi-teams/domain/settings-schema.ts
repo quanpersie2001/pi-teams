@@ -11,7 +11,16 @@ import { MAX_MAX_CONCURRENT, MIN_MAX_CONCURRENT } from "./config.js";
 /** Settings file a key may be written to. `global` keys cannot be elevated from a project file. */
 export type SettingScopeRule = "both" | "global";
 
-export type SettingGroup = "execution" | "validation" | "ui" | "tasks" | "peers" | "backend";
+export type SettingGroup =
+	| "execution"
+	| "validation"
+	| "ui"
+	| "tasks"
+	| "peers"
+	| "backend"
+	| "resources"
+	| "cleanup"
+	| "tracing";
 
 export const SETTING_GROUP_LABELS: Readonly<Record<SettingGroup, string>> = {
 	execution: "Execution (concurrency, turns, time budgets, isolation)",
@@ -20,6 +29,9 @@ export const SETTING_GROUP_LABELS: Readonly<Record<SettingGroup, string>> = {
 	tasks: "Tasks (inline widget, automation)",
 	peers: "Peers (messaging, policy — global only)",
 	backend: "Backend (launcher mode)",
+	resources: "Resources (session/team budgets)",
+	cleanup: "Cleanup (private runtime retention)",
+	tracing: "Tracing (bounded local metadata)",
 };
 
 export interface SettingChoice {
@@ -34,7 +46,7 @@ export interface SettingSpec {
 	readonly path: readonly string[];
 	readonly group: SettingGroup;
 	readonly label: string;
-	readonly kind: "boolean" | "integer" | "seconds" | "text" | "choice";
+	readonly kind: "boolean" | "integer" | "number" | "seconds" | "text" | "choice";
 	readonly scope: SettingScopeRule;
 	/** Takes effect for new children/sessions, not the running one. */
 	readonly restart?: boolean;
@@ -47,6 +59,16 @@ const bool = (on: string, off: string): readonly SettingChoice[] => [
 	{ label: on, value: true },
 	{ label: off, value: false },
 ];
+
+function sessionNumberSetting(
+	path: readonly string[],
+	group: SettingGroup,
+	label: string,
+	min: number,
+	max: number,
+): SettingSpec {
+	return { path, group, label, kind: "integer", scope: "both", restart: true, min, max };
+}
 
 /** Every editable key, in menu order. */
 export const SETTING_SPECS: readonly SettingSpec[] = [
@@ -216,6 +238,83 @@ export const SETTING_SPECS: readonly SettingSpec[] = [
 			{ label: "refuse", value: "refuse" },
 		],
 	},
+	sessionNumberSetting(
+		["limits", "maxTokens"],
+		"resources",
+		"Total observed tokens (0 = disabled; excludes cache-read)",
+		0,
+		Number.MAX_SAFE_INTEGER,
+	),
+	{
+		...sessionNumberSetting(
+			["limits", "maxCost"],
+			"resources",
+			"Total observed native cost (0 = disabled; unknown blocks admission)",
+			0,
+			Number.MAX_SAFE_INTEGER,
+		),
+		kind: "number",
+	},
+	sessionNumberSetting(
+		["limits", "maxWallSeconds"],
+		"resources",
+		"Session wall-clock seconds (0 = disabled)",
+		0,
+		Math.floor(2_147_483_647 / 1_000),
+	),
+	sessionNumberSetting(
+		["limits", "maxRuns"],
+		"resources",
+		"Total admitted assignments (0 = disabled)",
+		0,
+		Number.MAX_SAFE_INTEGER,
+	),
+	sessionNumberSetting(
+		["limits", "reservationRetries"],
+		"resources",
+		"Automatic task reservation retries (0 = none)",
+		0,
+		3,
+	),
+	sessionNumberSetting(
+		["cleanup", "debugRetentionSeconds"],
+		"cleanup",
+		"Private debug retention seconds (0 = ephemeral)",
+		0,
+		604_800,
+	),
+	sessionNumberSetting(
+		["cleanup", "maxDebugBytes"],
+		"cleanup",
+		"Maximum debug bytes retained per runtime directory",
+		0,
+		256 * 1024 * 1024,
+	),
+	{
+		path: ["tracing", "enabled"],
+		group: "tracing",
+		label: "Local causal metadata tracing",
+		kind: "boolean",
+		scope: "both",
+		restart: true,
+		choices: bool("on", "off"),
+	},
+	sessionNumberSetting(["tracing", "maxBytes"], "tracing", "Maximum trace bytes per session", 1, 1024 * 1024),
+	sessionNumberSetting(["tracing", "maxRecords"], "tracing", "Maximum trace records per session", 1, 4096),
+	sessionNumberSetting(
+		["tracing", "retentionSeconds"],
+		"tracing",
+		"Inactive trace retention seconds (0 = collect at session end)",
+		0,
+		604_800,
+	),
+	sessionNumberSetting(
+		["tracing", "maxProjectBytes"],
+		"tracing",
+		"Project trace byte budget (active owners remain protected)",
+		1,
+		16 * 1024 * 1024,
+	),
 	{
 		path: ["backend"],
 		group: "backend",
@@ -279,10 +378,20 @@ export function parseSettingText(spec: SettingSpec, text: string): SettingParseR
 	}
 	if (spec.kind === "choice") return { ok: false, reason: "pick one of the listed choices" };
 	if (spec.kind === "boolean") return { ok: false, reason: "pick one of the listed choices" };
+	if (spec.kind === "number") {
+		if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return { ok: false, reason: "expected a non-negative decimal number" };
+		const value = Number(trimmed);
+		if (!Number.isFinite(value) || value > Number.MAX_SAFE_INTEGER)
+			return { ok: false, reason: "number is outside the supported range" };
+		if (spec.min !== undefined && value < spec.min) return { ok: false, reason: `must be >= ${spec.min}` };
+		if (spec.max !== undefined && value > spec.max) return { ok: false, reason: `must be <= ${spec.max}` };
+		return { ok: true, value };
+	}
 	if (!/^\d+$/.test(trimmed)) {
 		return { ok: false, reason: "expected a whole number (digits only)" };
 	}
 	const value = Number.parseInt(trimmed, 10);
+	if (!Number.isSafeInteger(value)) return { ok: false, reason: "number is outside the supported range" };
 	if (spec.kind === "seconds") return { ok: true, value };
 	if (spec.min !== undefined && value < spec.min) return { ok: false, reason: `must be >= ${spec.min}` };
 	if (spec.max !== undefined && value > spec.max) return { ok: false, reason: `must be <= ${spec.max}` };

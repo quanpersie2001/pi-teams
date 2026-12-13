@@ -590,9 +590,3 @@ describe("fullscreen agent transcript", () => {
 		expect(updated.match(/UPDATED_OUTPUT/g)).toHaveLength(1);
 	});
 });
-
-describe("usage sanity", () => {
-	it("keeps the shared usage zero value untouched", () => {
-		expect(EMPTY_USAGE.totalTokens).toBe(0);
-	});
-});

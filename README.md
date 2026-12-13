@@ -26,6 +26,8 @@ Requires **Node.js ≥22.19** and **Pi ≥1.0.4 and <1.1.0**.
 pi install npm:@quandev104/pi-teams
 ```
 
+npm packages include the compiled parent and child runtimes. From a checkout, run `npm run build` before `npm run dev:pi`. Rebuild after edits or use `npm run dev` to watch the sources. For parent-only development, `pi -ne -e ./extension-src/pi-teams/pi/index.ts` bypasses the compiled parent; launching children still requires the build.
+
 ### Disable for one process
 
 ```bash

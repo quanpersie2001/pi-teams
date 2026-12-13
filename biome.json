@@ -27,6 +27,13 @@
 		}
 	},
 	"files": {
-		"includes": ["extension-src/**/*.ts", "test/**/*.ts", "*.ts", "!references"]
+		"includes": [
+			"extension-src/**/*.ts",
+			"test/**/*.ts",
+			"scripts/skills-eval/*.mjs",
+			"scripts/package-smoke.mjs",
+			"*.ts",
+			"!references"
+		]
 	}
 }

@@ -79,7 +79,11 @@ function isTeamRoster(value: unknown): value is TeamRoster {
 }
 
 /** Build the fs-backed roster store for one session's team directory. */
-export function createPiTeamStore(cwd: string, sessionId: string): TeamStore {
+export function createPiTeamStore(
+	cwd: string,
+	sessionId: string,
+	options: { assertWritable?: () => void } = {},
+): TeamStore {
 	const teamDir = teamDirFor(cwd, sessionId);
 	const configPath = join(teamDir, "config.json");
 	return {
@@ -114,6 +118,7 @@ export function createPiTeamStore(cwd: string, sessionId: string): TeamStore {
 			return parsed;
 		},
 		writeRoster(roster: TeamRoster): void {
+			options.assertWritable?.();
 			mkdirSync(teamDir, { recursive: true, mode: 0o700 });
 			const tempPath = `${configPath}.tmp`;
 			writeFileSync(tempPath, JSON.stringify(roster, undefined, "\t"), { mode: 0o600 });

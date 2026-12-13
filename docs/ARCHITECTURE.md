@@ -66,7 +66,9 @@ Steering is a command, not a lifecycle state. Backend `disconnected` is unknown 
 
 `Agent.prepareLoadout` exposes canonical enabled specialist names/effective descriptions before each model turn. `pi/agent-mention-autocomplete.ts` wraps public `ctx.ui.addAutocompleteProvider`, merges native/agent suggestions and delegates acceptance to the owning provider. It neither replaces the editor nor launches children.
 
-Build emits `dist/extensions/pi-teams.js`, `child-bridge.js`, `headless-child.js`, `terminal-client.js` and shared chunks. Multiplexer panes run the packaged terminal client; their UI comes from the installed supported Pi peer's public `InteractiveMode`, not a custom Child View or a second Pi session.
+The manifest points to `extension-src/pi-teams/pi/entry.ts`. Pi loads this thin adapter through Jiti and supplies the SDK, TUI and TypeBox instances. The adapter loads only the precompiled `dist/extensions/pi-teams.cjs` parent factory through Node, with a fresh closure on reload. A checkout without the bundle falls back to the TS source. `prepack` rebuilds the parent and child artifacts. The npm allowlist includes both Windows PowerShell helpers but excludes the demo video, maps and parent source graph.
+
+Build also emits `dist/extensions/pi-teams.js` (ESM adapter), `child-bridge.js`, `headless-child.js`, `terminal-client.js` and shared chunks. Multiplexer panes run the packaged terminal client; their UI comes from the installed supported Pi peer's public `InteractiveMode`, not a custom Child View or a second Pi session.
 
 ## 5. AgentManager
 
