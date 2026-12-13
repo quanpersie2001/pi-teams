@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.20] - 2026-12-13
+
+### Features
+
+- *(runtime)* Harden resource lifecycle and package loading
+
 ## [0.1.19] - 2026-11-15
 
 ### Bug Fixes
