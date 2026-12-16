@@ -1,0 +1,20 @@
+name: Windows proof diagnostic
+on:
+  push:
+    branches: [fix/windows-native-proof]
+permissions:
+  contents: read
+jobs:
+  native-proof:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Capture native metadata proof
+        run: node scripts/windows-proof-diagnostic.mjs
+      - run: npm ci
+      - run: npm run build
+      - name: Run real packed startup and reload
+        run: npm run package:smoke
