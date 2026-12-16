@@ -12,6 +12,7 @@ import { ProjectCleanupHostAdapter } from "./cleanup-host.js";
 import { extractNativeReferencePaths } from "./native-cleanup-references.js";
 import { teamsArtifactDir } from "./registry-host.js";
 import { createTaskReferencePublication } from "./task-reference-publication.js";
+import { createWindowsCleanupMetadataStorage } from "./windows-cleanup-metadata.js";
 
 const PUBLICATION_SCOPE_ERROR = "Native task publication scope is ambiguous or changed.";
 
@@ -141,12 +142,24 @@ export function createNativeTaskPublication(
 	if (declaredTeamDir !== expectedDeclaredTeamDir) return undefined;
 	if (teamId !== basename(declaredTeamDir) || !isSafeCleanupId(teamId)) throw new Error(PUBLICATION_SCOPE_ERROR);
 
-	const host = new ProjectCleanupHostAdapter({ configCwd: configCwdInput, getLockIdentity: () => undefined });
+	const windowsStorage =
+		process.platform === "win32" ? createWindowsCleanupMetadataStorage(declaredTeamsRoot) : undefined;
+	const host = new ProjectCleanupHostAdapter({
+		configCwd: configCwdInput,
+		getLockIdentity: () => undefined,
+		...(windowsStorage
+			? {
+					withMetadataProof: (operation, paths) => windowsStorage.withProof(operation, paths),
+					isReparsePoint: (path, stats) => windowsStorage.isReparsePoint(path, stats),
+				}
+			: {}),
+	});
 	const teamsRoot = host.root;
 	const teamRootPath = join(teamsRoot, "t", teamId);
 	const teamsRootBinding = directoryBinding(teamsRoot, teamsRoot);
 	const teamDirectoryBinding = directoryBinding(declaredTeamDir, teamRootPath);
 	if (!catalogExists(teamsRoot)) return undefined;
+	windowsStorage?.captureExisting();
 
 	const hostReceiver = host;
 	const readCatalogSnapshotSync = host.readCatalogSnapshotSync;

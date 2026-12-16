@@ -16,5 +16,7 @@ jobs:
         run: node scripts/windows-proof-diagnostic.mjs
       - run: npm ci
       - run: npm run build
+      - name: Check native alias, Unicode and junction fixtures
+        run: npx vitest run test/integration/windows-metadata-native.test.ts --no-file-parallelism
       - name: Run real packed startup and reload
         run: npm run package:smoke

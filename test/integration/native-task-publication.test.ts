@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { TaskBoardService } from "../../extension-src/pi-teams/app/task-board-service.js";
 import { TeamService } from "../../extension-src/pi-teams/app/team-service.js";
 import { ProjectCleanupHostAdapter } from "../../extension-src/pi-teams/pi/cleanup-host.js";
@@ -10,8 +10,27 @@ import { createProjectSessionController } from "../../extension-src/pi-teams/pi/
 import { runStoreLockPath } from "../../extension-src/pi-teams/pi/run-store-lock.js";
 import { createPiTeamStore } from "../../extension-src/pi-teams/pi/teams-host.js";
 
+const windowsStorage = vi.hoisted(() => ({
+	enabled: false,
+	captureExisting: vi.fn(),
+	withProof: vi.fn((operation: () => unknown) => operation()),
+	isReparsePoint: vi.fn(() => false),
+}));
+vi.mock("../../extension-src/pi-teams/pi/windows-cleanup-metadata.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../extension-src/pi-teams/pi/windows-cleanup-metadata.js")>();
+	return {
+		...actual,
+		createWindowsCleanupMetadataStorage: vi.fn((root: string) =>
+			windowsStorage.enabled ? windowsStorage : actual.createWindowsCleanupMetadataStorage(root),
+		),
+	};
+});
+
 const roots: string[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
+	vi.clearAllMocks();
+	windowsStorage.enabled = false;
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const identity = {
@@ -181,4 +200,44 @@ it("does not create cleanup metadata for non-native standalone boards", () => {
 	const board = new TaskBoardService({ teamDir, self: "lead" });
 	expect(board.create({ title: "ordinary standalone work" }).title).toBe("ordinary standalone work");
 	expect(existsSync(join(cwd, ".pi"))).toBe(false);
+});
+
+// Composition test only: these callbacks simulate Windows proof, not native ACL verification.
+it("wires read-only Windows proof while retaining the exact original writer and lease", async () => {
+	const fx = await fixture();
+	const guard = vi.fn(function (this: unknown) {
+		expect(this).toBe(options);
+		fx.lease.assertWritable();
+	});
+	const options = { configCwd: fx.cwd, teamDir: fx.team.teamDir, assertWritable: guard };
+	windowsStorage.enabled = true;
+	const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+	const publication = createNativeTaskPublication(options);
+	expect(windowsStorage.captureExisting).toHaveBeenCalledTimes(1);
+	expect(windowsStorage.withProof).toHaveBeenCalled();
+	expect(windowsStorage.isReparsePoint).toHaveBeenCalled();
+	if (!publication) throw new Error("Missing Windows publication");
+	const workerPublication = createNativeTaskPublication({ configCwd: fx.cwd, teamDir: fx.team.teamDir });
+	if (!workerPublication) throw new Error("Missing worker publication");
+	const workerBoard = new TaskBoardService({ teamDir: fx.team.teamDir, self: "lead", publication: workerPublication });
+	const board = new TaskBoardService({ teamDir: fx.team.teamDir, self: "lead", publication });
+	board.create({ title: "Windows composition" });
+	expect(guard).toHaveBeenCalled();
+	options.assertWritable = () => {};
+	platform.mockRestore();
+	await fx.lease.close();
+	const next = await fx.controller.acquire("task-native-sdk");
+	expect(() => workerBoard.create({ title: "replacement lease" })).toThrow();
+	expect(() => board.create({ title: "stale Windows composition" })).toThrow();
+	platform.mockRestore();
+	await next.close();
+});
+
+it("does not capture Windows metadata for generic or catalog-free managed teams", async () => {
+	const fx = await fixture();
+	rmSync(join(fx.host.root, ".gc-v1"), { recursive: true });
+	vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+	expect(createNativeTaskPublication({ configCwd: fx.cwd, teamDir: join(fx.cwd, "generic") })).toBeUndefined();
+	expect(createNativeTaskPublication({ configCwd: fx.cwd, teamDir: fx.team.teamDir })).toBeUndefined();
+	expect(windowsStorage.captureExisting).not.toHaveBeenCalled();
 });

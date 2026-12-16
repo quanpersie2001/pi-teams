@@ -110,6 +110,55 @@ describe("Windows metadata storage proof", () => {
 			expect(options).toMatchObject({ timeout: 15_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
 		}
 	});
+	it("captures existing metadata with a fresh read-only Batch and no provisioning", () => {
+		const { root, storage } = fixture();
+		mkdirSync(join(root, ".gc-v1"));
+		writeFileSync(join(root, ".gc-v1", "existing"), "unchanged");
+		storage.captureExisting();
+		expect(ensureWindowsPeerStorage).not.toHaveBeenCalled();
+		expect(execFileSync).toHaveBeenCalledTimes(1);
+		const [, args, options] = vi.mocked(execFileSync).mock.calls[0];
+		expect(args?.[args.indexOf("-Mode") + 1]).toBe("Batch");
+		expect(JSON.parse(String(options?.input))).toEqual({ paths: [], created: [] });
+		expect(readFileSync(join(root, ".gc-v1", "existing"), "utf8")).toBe("unchanged");
+		storage.withProof(() => expect(storage.isReparsePoint(root, lstatSync(root))).toBe(false));
+	});
+	it("fails closed for missing or invalid existing directories without creating them", () => {
+		const { root, storage } = fixture();
+		for (const invalid of ["missing-metadata", "file-metadata", "missing-root", "file-root"]) {
+			rmSync(root, { recursive: true, force: true });
+			if (invalid === "file-root") writeFileSync(root, "not a directory");
+			else if (invalid !== "missing-root") {
+				mkdirSync(root);
+				if (invalid === "file-metadata") writeFileSync(join(root, ".gc-v1"), "not a directory");
+			}
+			expect(() => storage.captureExisting()).toThrow();
+			expect(() => storage.assertWritable()).toThrow("not prepared");
+		}
+		expect(ensureWindowsPeerStorage).not.toHaveBeenCalled();
+		expect(execFileSync).not.toHaveBeenCalled();
+	});
+	it("clears an earlier capture after unsafe, partial or failed ACL/reparse proof", () => {
+		const { root, storage } = fixture();
+		mkdirSync(join(root, ".gc-v1"));
+		const native = vi.mocked(execFileSync).getMockImplementation();
+		if (!native) throw new Error("Missing simulated native helper");
+		for (const output of ['{"safe":false}', '{"safe":true,"paths":[]}', "invalid-json"]) {
+			vi.mocked(execFileSync).mockImplementation(native);
+			storage.captureExisting();
+			vi.mocked(execFileSync).mockReturnValue(output);
+			expect(() => storage.captureExisting()).toThrow();
+			vi.mocked(execFileSync).mockImplementation(native);
+			expect(() => storage.withProof(() => {})).toThrow("not prepared");
+		}
+		storage.captureExisting();
+		vi.mocked(execFileSync).mockImplementation(() => {
+			throw new Error("ACL proof failed");
+		});
+		expect(() => storage.captureExisting()).toThrow("ACL proof failed");
+		expect(() => storage.assertWritable()).toThrow("not prepared");
+		expect(ensureWindowsPeerStorage).not.toHaveBeenCalled();
+	});
 	it("fails before provisioning when root/ancestor/owner/write-ACE proof fails", async () => {
 		const { storage } = fixture();
 		for (const output of ['{"safe":false}', "{}", "garbage"]) {

@@ -23,6 +23,7 @@ import { createNativeCleanupReferenceReader } from "./native-cleanup-references.
 import type { NativeCleanupAuthority } from "./project-session-controller.js";
 import { withRunStoreLock } from "./run-store-lock.js";
 import type { NativeTraceAuthority } from "./trace-owned-host.js";
+import { createWindowsCleanupMetadataStorage } from "./windows-cleanup-metadata.js";
 
 const MAX_PENDING_MAINTENANCE = 32;
 
@@ -286,9 +287,18 @@ export function createNativeProjectCleanup(options: NativeProjectCleanupOptions)
 		return catalog;
 	};
 
+	const windowsStorage = process.platform === "win32" ? createWindowsCleanupMetadataStorage(originalRoot) : undefined;
 	const hostAdapter = new ProjectCleanupHostAdapter({
 		configCwd: originalConfigCwd,
 		assertCurrent,
+		...(windowsStorage
+			? {
+					assertMetadataWritable: () => windowsStorage.assertWritable(),
+					withMetadataProof: (operation, paths) => windowsStorage.withProof(operation, paths),
+					recordMetadataCreation: (path, stats) => windowsStorage.recordMetadataCreation(path, stats),
+					isReparsePoint: (path, stats) => windowsStorage.isReparsePoint(path, stats),
+				}
+			: {}),
 		getLockIdentity() {
 			assertCurrent();
 			return traceIdentityCopy;
@@ -301,6 +311,7 @@ export function createNativeProjectCleanup(options: NativeProjectCleanupOptions)
 		},
 	});
 	if (hostAdapter.root !== originalRoot) throw new Error("Cleanup host resolved outside the captured teams root.");
+	windowsStorage?.captureExisting();
 	const guardedHost = guardHost(hostAdapter, assertCurrent);
 
 	const readRunStoreSnapshot = captureZeroArg(options.readRunStoreSnapshot);

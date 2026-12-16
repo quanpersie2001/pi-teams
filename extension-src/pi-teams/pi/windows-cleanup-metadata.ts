@@ -63,6 +63,7 @@ function directoryIdentity(path: string): string {
 /** Only .gc-v1 is provisioned; snapshots live only inside explicit synchronous scopes. */
 export function createWindowsCleanupMetadataStorage(root: string): {
 	prepare(): Promise<void>;
+	captureExisting(): void;
 	assertWritable(): void;
 	withProof<T>(operation: () => T, paths?: readonly string[]): T;
 	recordMetadataCreation(path: string, stats: Stats): void;
@@ -171,6 +172,18 @@ export function createWindowsCleanupMetadataStorage(root: string): {
 		}
 	};
 	return {
+		captureExisting() {
+			prepared = undefined;
+			scope = undefined;
+			try {
+				prepared = { root: directoryIdentity(absoluteRoot), metadata: directoryIdentity(gcDirectory) };
+				// No creation receipts: Batch only proves the existing tree, never repairs it.
+				batch([]);
+			} catch (error) {
+				prepared = undefined;
+				throw error;
+			}
+		},
 		async prepare() {
 			prepared = undefined;
 			const rootIdentity = directoryIdentity(absoluteRoot);
