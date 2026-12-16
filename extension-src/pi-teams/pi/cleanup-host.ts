@@ -79,6 +79,12 @@ export interface ProjectCleanupHostOptions {
 	assertCurrent?: () => void;
 	/** Positive dead proof is required before any stale lock can be reclaimed. */
 	proveLockOwner?: (identity: CleanupHostIdentity) => Promise<CleanupOwnerProof>;
+	/** Fresh positive ACL/root proof required before every Windows metadata mutation. */
+	assertMetadataWritable?: () => void;
+	/** Native evidence may be reused only inside this synchronous phase. */
+	withMetadataProof?: <T>(operation: () => T, paths?: readonly string[]) => T;
+	/** Only for entries this adapter has just exclusively created. */
+	recordMetadataCreation?: (path: string, stats: Stats) => void;
 	/** Supported Windows hosts must inject a reparse-point probe. */
 	isReparsePoint?: (path: string, stats: Stats) => boolean | undefined;
 	platform?: string;
@@ -174,47 +180,51 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 	}
 
 	async readCatalog(): Promise<ProjectCleanupCatalogV1> {
-		this.assertRootBinding(false);
-		const path = join(this.gcDirectory, CATALOG_FILE);
-		let serialized: string;
-		try {
-			this.assertSafeDirectoryPath(this.gcDirectory, false);
-			this.assertRegularMetadataFile(path);
-			const stats = lstatSync(path);
-			if (stats.size > PROJECT_CLEANUP_MAX_CATALOG_BYTES)
-				throw new ProjectCleanupMetadataError("Project cleanup catalog exceeds the 4 MiB bound.");
-			serialized = readFileSync(path, "utf8");
-		} catch (error) {
-			if (isMissing(error)) return emptyProjectCleanupCatalog(this.provisionalRootId, false);
-			throw error;
-		}
-		let value: unknown;
-		try {
-			value = JSON.parse(serialized);
-		} catch (error) {
-			throw new ProjectCleanupMetadataError(`Project cleanup catalog is corrupt; preserving it (${String(error)}).`);
-		}
-		return parseProjectCleanupCatalog(value);
+		return this.withMetadataProof(() => {
+			this.assertRootBinding(false);
+			const path = join(this.gcDirectory, CATALOG_FILE);
+			let serialized: string;
+			try {
+				this.assertSafeDirectoryPath(this.gcDirectory, false);
+				this.assertRegularMetadataFile(path);
+				const stats = lstatSync(path);
+				if (stats.size > PROJECT_CLEANUP_MAX_CATALOG_BYTES)
+					throw new ProjectCleanupMetadataError("Project cleanup catalog exceeds the 4 MiB bound.");
+				serialized = readFileSync(path, "utf8");
+			} catch (error) {
+				if (isMissing(error)) return emptyProjectCleanupCatalog(this.provisionalRootId, false);
+				throw error;
+			}
+			let value: unknown;
+			try {
+				value = JSON.parse(serialized);
+			} catch (error) {
+				throw new ProjectCleanupMetadataError(`Project cleanup catalog is corrupt; preserving it (${String(error)}).`);
+			}
+			return parseProjectCleanupCatalog(value);
+		});
 	}
 
 	async transact<T>(operation: (catalog: ProjectCleanupCatalogV1) => ProjectCleanupTransactionResult<T>): Promise<T> {
 		const lock = await this.acquireLock();
 		try {
-			this.assertScope?.();
-			const initializeFresh = this.rootCreatedByHost && this.catalogMissingSync();
-			// Fresh bootstrap is one-use, including uncertain or failed initial writes.
-			const original = this.readCatalogSync(initializeFresh);
-			if (initializeFresh) this.rootCreatedByHost = false;
-			const working = structuredClone(original);
-			const result = operation(working);
-			this.assertScope?.();
-			if (result.changed || initializeFresh) {
-				working.generation = original.generation + (result.changed ? 1 : 0);
-				this.assertCatalogFenceMonotonic(original, working);
-				assertProjectCleanupCatalog(working);
-				this.writeCatalog(working);
-			}
-			return result.value;
+			return this.withMetadataProof(() => {
+				this.assertScope?.();
+				const initializeFresh = this.rootCreatedByHost && this.catalogMissingSync();
+				// Fresh bootstrap is one-use, including uncertain or failed initial writes.
+				const original = this.readCatalogSync(initializeFresh);
+				if (initializeFresh) this.rootCreatedByHost = false;
+				const working = structuredClone(original);
+				const result = operation(working);
+				this.assertScope?.();
+				if (result.changed || initializeFresh) {
+					working.generation = original.generation + (result.changed ? 1 : 0);
+					this.assertCatalogFenceMonotonic(original, working);
+					assertProjectCleanupCatalog(working);
+					this.writeCatalog(working);
+				}
+				return result.value;
+			});
 		} finally {
 			await this.releaseLock(lock);
 		}
@@ -231,24 +241,26 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 		const lock = await this.acquireLock();
 		try {
 			this.assertScope?.();
-			this.assertRootBinding(false);
-			return withRunStoreLock(this.root, () => {
+			return this.withMetadataProof(() => {
 				this.assertRootBinding(false);
-				const initializeFresh = this.rootCreatedByHost && this.catalogMissingSync();
-				const original = this.readCatalogSync(initializeFresh);
-				if (initializeFresh) this.rootCreatedByHost = false;
-				const working = structuredClone(original);
-				const result = operation(working);
-				this.assertScope?.();
-				if (typeof result === "object" && result !== null && typeof Reflect.get(result, "then") === "function")
-					throw new TypeError("Fenced cleanup claim callbacks must be synchronous.");
-				if (result.changed || initializeFresh) {
-					working.generation = original.generation + (result.changed ? 1 : 0);
-					this.assertCatalogFenceMonotonic(original, working);
-					assertProjectCleanupCatalog(working);
-					this.writeCatalog(working);
-				}
-				return result.value;
+				return withRunStoreLock(this.root, () => {
+					this.assertRootBinding(false);
+					const initializeFresh = this.rootCreatedByHost && this.catalogMissingSync();
+					const original = this.readCatalogSync(initializeFresh);
+					if (initializeFresh) this.rootCreatedByHost = false;
+					const working = structuredClone(original);
+					const result = operation(working);
+					this.assertScope?.();
+					if (typeof result === "object" && result !== null && typeof Reflect.get(result, "then") === "function")
+						throw new TypeError("Fenced cleanup claim callbacks must be synchronous.");
+					if (result.changed || initializeFresh) {
+						working.generation = original.generation + (result.changed ? 1 : 0);
+						this.assertCatalogFenceMonotonic(original, working);
+						assertProjectCleanupCatalog(working);
+						this.writeCatalog(working);
+					}
+					return result.value;
+				});
 			});
 		} finally {
 			await this.releaseLock(lock);
@@ -303,19 +315,21 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 
 	async inspectDirectory(ref: CleanupDirectoryRef): Promise<CleanupPathInspection | undefined> {
 		const path = this.directoryPath(ref);
-		this.assertRootBinding(false);
-		let stats: Stats;
-		try {
-			stats = this.safeLstat(path);
-		} catch (error) {
-			if (isMissing(error)) return undefined;
-			throw error;
-		}
-		if (!stats.isDirectory()) throw new Error("Cleanup candidate is not a plain directory.");
-		const canonical = realpathSync(path);
-		if (!isWithin(this.root, canonical)) throw new Error("Cleanup candidate escapes canonical project root.");
-		const measured = this.measureTree(path);
-		return { identity: fileIdentity(stats), bytes: measured.bytes, entries: measured.entries };
+		return this.withMetadataProof(() => {
+			this.assertRootBinding(false);
+			let stats: Stats;
+			try {
+				stats = this.safeLstat(path);
+			} catch (error) {
+				if (isMissing(error)) return undefined;
+				throw error;
+			}
+			if (!stats.isDirectory()) throw new Error("Cleanup candidate is not a plain directory.");
+			const canonical = realpathSync(path);
+			if (!isWithin(this.root, canonical)) throw new Error("Cleanup candidate escapes canonical project root.");
+			const measured = this.measureTree(path);
+			return { identity: fileIdentity(stats), bytes: measured.bytes, entries: measured.entries };
+		}, [path]);
 	}
 
 	async inspectArtifact(unit: CleanupRuntimeUnitV1, path: string): Promise<{ bytes: number } | undefined> {
@@ -323,33 +337,34 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 		if (!isSafeCleanupRelativePath(path) || !path.startsWith(`${sessionDirPath(unit.sessionDirId)}/`))
 			throw new Error("Artifact path is outside its catalog-owned sessionDir.");
 		const absolute = this.resolveCatalogPath(path);
-		this.assertRootBinding(false);
-		try {
-			const ownerStats = this.assertSafeDirectoryPath(ownerDirectory, false);
-			if (!ownerStats.isDirectory()) throw new Error("Owning catalog sessionDir is not a directory.");
-			const ownerCanonical = realpathSync(ownerDirectory);
-			this.assertSafeDirectoryPath(dirname(absolute), false);
-			const stats = this.safeLstat(absolute);
-			if (!stats.isFile()) throw new Error("Pinned artifact must be a regular file.");
-			const canonical = realpathSync(absolute);
-			if (!isWithin(ownerCanonical, canonical))
-				throw new Error("Pinned artifact escapes its catalog-owned sessionDir.");
-			return { bytes: stats.size };
-		} catch (error) {
-			if (isMissing(error)) return undefined;
-			throw error;
-		}
+		return this.withMetadataProof(() => {
+			this.assertRootBinding(false);
+			try {
+				const ownerStats = this.assertSafeDirectoryPath(ownerDirectory, false);
+				if (!ownerStats.isDirectory()) throw new Error("Owning catalog sessionDir is not a directory.");
+				const ownerCanonical = realpathSync(ownerDirectory);
+				this.assertSafeDirectoryPath(dirname(absolute), false);
+				const stats = this.safeLstat(absolute);
+				if (!stats.isFile()) throw new Error("Pinned artifact must be a regular file.");
+				const canonical = realpathSync(absolute);
+				if (!isWithin(ownerCanonical, canonical))
+					throw new Error("Pinned artifact escapes its catalog-owned sessionDir.");
+				return { bytes: stats.size };
+			} catch (error) {
+				if (isMissing(error)) return undefined;
+				throw error;
+			}
+		}, [absolute]);
 	}
 
 	/** A handle is exposed for bounded locking tests and integration diagnostics. */
 	async acquireLock(): Promise<CleanupLockHandle> {
-		this.assertMutationSupported();
 		const identity = this.options.getLockIdentity();
 		if (!isCleanupHostIdentity(identity))
 			throw new ProjectCleanupLockError(
 				"Cannot acquire project cleanup lock without a verified host process identity.",
 			);
-		this.ensureStorageDirectories();
+		this.withMetadataProof(() => this.ensureStorageDirectories());
 		// Lock waits use a monotonic clock, independent of an injected/frozen catalog clock.
 		const deadline = performance.now() + this.lockWaitMs;
 		for (;;) {
@@ -372,12 +387,14 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 	async releaseLock(handle: CleanupLockHandle): Promise<boolean> {
 		const lockPath = join(this.gcDirectory, LOCK_DIR);
 		try {
-			this.assertMutationSupported();
-			this.assertSafeDirectoryPath(lockPath, false);
-			const record = this.readLockRecord(lockPath);
-			if (!record || record.token !== handle.token) return false;
-			this.removeLockDirectory(lockPath, handle.token);
-			return true;
+			return this.withMetadataProof(() => {
+				this.assertMetadataMutationSupported();
+				this.assertSafeDirectoryPath(lockPath, false);
+				const record = this.readLockRecord(lockPath);
+				if (!record || record.token !== handle.token) return false;
+				this.removeLockDirectory(lockPath, handle.token);
+				return true;
+			});
 		} catch {
 			return false;
 		}
@@ -447,7 +464,7 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 
 	/** Detached, validated snapshot for synchronous policy reads; never grants collection authority. */
 	readCatalogSnapshotSync(): Readonly<ProjectCleanupCatalogV1> {
-		return structuredClone(this.readCatalogSync());
+		return this.withMetadataProof(() => structuredClone(this.readCatalogSync()));
 	}
 
 	private catalogMissingSync(): boolean {
@@ -466,6 +483,7 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 	}
 
 	private fsyncDirectory(path: string): void {
+		if (this.platform === "win32") return;
 		const fd = openSync(path, "r");
 		try {
 			fsyncSync(fd);
@@ -506,7 +524,9 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 			fsyncSync(fd);
 			closeSync(fd);
 			fd = undefined;
+			this.recordMetadataCreation(temporary);
 			if (this.platform !== "win32") chmodSync(temporary, 0o600);
+			this.assertMetadataMutationSupported();
 			this.assertRootBinding(false);
 			if (lstatOrMissing(path) !== undefined) this.assertRegularMetadataFile(path);
 			else this.assertSafeDirectoryPath(this.gcDirectory, false);
@@ -515,6 +535,7 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 		} catch (error) {
 			if (fd !== undefined) closeSync(fd);
 			try {
+				this.assertMetadataMutationSupported();
 				unlinkSync(temporary);
 			} catch {
 				// A leftover random temp is not authoritative metadata.
@@ -524,9 +545,9 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 	}
 
 	private ensureStorageDirectories(): void {
-		this.assertMutationSupported();
+		this.assertMetadataMutationSupported();
 		this.assertRootBinding(true);
-		mkdirSync(this.gcDirectory, { recursive: true, mode: 0o700 });
+		if (this.platform !== "win32") mkdirSync(this.gcDirectory, { recursive: true, mode: 0o700 });
 		this.assertSafeDirectoryPath(this.gcDirectory, false);
 		if (this.platform !== "win32") chmodSync(this.gcDirectory, 0o700);
 	}
@@ -536,6 +557,22 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 		const trash = join(this.gcDirectory, "trash");
 		mkdirSync(trash, { recursive: true, mode: 0o700 });
 		this.assertSafeDirectoryPath(trash, false);
+	}
+
+	private recordMetadataCreation(path: string): void {
+		if (this.platform === "win32") this.options.recordMetadataCreation?.(path, lstatSync(path));
+	}
+
+	private withMetadataProof<T>(operation: () => T, paths?: readonly string[]): T {
+		if (this.platform === "win32" && this.options.withMetadataProof)
+			return this.options.withMetadataProof(operation, paths);
+		return operation();
+	}
+
+	private assertMetadataMutationSupported(): void {
+		if (this.platform !== "win32") return;
+		if (!this.options.assertMetadataWritable) this.assertMutationSupported();
+		this.options.assertMetadataWritable?.();
 	}
 
 	private assertMutationSupported(): void {
@@ -571,7 +608,9 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 			}
 			stats = lstatSync(this.root);
 		}
-		if (!stats || stats.isSymbolicLink() || !stats.isDirectory() || this.isReparsePoint(this.root, stats) === true)
+		const reparse = stats ? this.isReparsePoint(this.root, stats) : undefined;
+		if (stats && reparse === undefined) throw new Error("Platform reparse-point proof is unavailable.");
+		if (!stats || stats.isSymbolicLink() || !stats.isDirectory() || reparse !== false)
 			throw new Error("Canonical project teams root is a symlink, reparse point, or non-directory.");
 		const canonical = realpathSync(this.root);
 		if (resolve(canonical) !== resolve(this.root)) throw new Error("Project teams root canonical identity changed.");
@@ -714,6 +753,12 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 	}
 
 	private tryCreateLock(path: string, handle: CleanupLockHandle): boolean {
+		return this.withMetadataProof(() => this.tryCreateLockSync(path, handle));
+	}
+
+	private tryCreateLockSync(path: string, handle: CleanupLockHandle): boolean {
+		this.assertMetadataMutationSupported();
+		this.assertSafeDirectoryPath(this.gcDirectory, false);
 		try {
 			mkdirSync(path, { mode: 0o700 });
 		} catch (error) {
@@ -721,15 +766,19 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 			throw error;
 		}
 		try {
+			this.recordMetadataCreation(path);
 			if (this.platform !== "win32") chmodSync(path, 0o700);
+			this.assertMetadataMutationSupported();
 			writeFileSync(
 				join(path, "owner.json"),
 				JSON.stringify({ version: 1, token: handle.token, identity: handle.identity } satisfies LockRecord),
 				{ encoding: "utf8", mode: 0o600, flag: "wx" },
 			);
+			this.recordMetadataCreation(join(path, "owner.json"));
 			return true;
 		} catch (error) {
 			try {
+				this.assertMetadataMutationSupported();
 				rmdirSync(path);
 			} catch {
 				// Partial lock is intentionally fail-closed and needs manual recovery.
@@ -777,11 +826,14 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 			if (!(await this.proveDeadLockOwner(reread.identity, deadline))) return false;
 			const names = readdirSync(lockPath);
 			if (names.length !== 1 || names[0] !== "owner.json") return false;
+			this.assertMetadataMutationSupported();
 			const stale = join(this.gcDirectory, `lock-stale-${randomUUID()}`);
 			renameSync(lockPath, stale);
 			const staleRecord = this.readLockRecord(stale);
 			if (!staleRecord || staleRecord.token !== existing.token) return false;
+			this.assertMetadataMutationSupported();
 			unlinkSync(join(stale, "owner.json"));
+			this.assertMetadataMutationSupported();
 			rmdirSync(stale);
 			return true;
 		} finally {
@@ -807,11 +859,13 @@ export class ProjectCleanupHostAdapter implements ProjectCleanupHost {
 	}
 
 	private removeLockDirectory(directory: string, token: string): void {
+		this.assertMetadataMutationSupported();
 		const record = this.readLockRecord(directory);
 		if (!record || record.token !== token) return;
 		const names = readdirSync(directory);
 		if (names.length !== 1 || names[0] !== "owner.json") return;
 		unlinkSync(join(directory, "owner.json"));
+		this.assertMetadataMutationSupported();
 		rmdirSync(directory);
 	}
 

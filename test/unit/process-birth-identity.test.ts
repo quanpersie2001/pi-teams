@@ -1,12 +1,39 @@
-import { describe, expect, it, vi } from "vitest";
+import { execFile } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LauncherCommandRunner } from "../../extension-src/pi-teams/domain/process-launcher.js";
 import { probeProcessBirth } from "../../extension-src/pi-teams/pi/process-launchers.js";
+import { resolveWindowsPowerShellPath } from "../../extension-src/pi-teams/pi/windows-powershell.js";
+
+vi.mock("node:child_process", async (importOriginal) => ({
+	...(await importOriginal<typeof import("node:child_process")>()),
+	execFile: vi.fn(),
+}));
+afterEach(() => vi.resetAllMocks());
 
 function runner(stdout: string): LauncherCommandRunner {
 	return { run: vi.fn(async () => ({ stdout, stderr: "" })) };
 }
 
 describe("read-only host process birth proof", () => {
+	it("allows bounded cold Windows CIM startup without increasing POSIX probe timeouts", async () => {
+		vi.mocked(execFile).mockImplementation(((_command, _args, _options, callback) => {
+			callback(null, JSON.stringify({ CreationDate: "2026-11-17T12:00:00Z", CommandLine: "" }), "");
+		}) as typeof execFile);
+		expect(await probeProcessBirth(123, { platform: "win32", isAlive: () => true })).toMatchObject({ state: "live" });
+		expect(execFile).toHaveBeenLastCalledWith(
+			resolveWindowsPowerShellPath(),
+			expect.any(Array),
+			expect.objectContaining({ timeout: 5_000 }),
+			expect.any(Function),
+		);
+		await probeProcessBirth(123, { platform: "linux", isAlive: () => true });
+		expect(execFile).toHaveBeenLastCalledWith(
+			"ps",
+			expect.any(Array),
+			expect.objectContaining({ timeout: 1_000 }),
+			expect.any(Function),
+		);
+	});
 	it("requires a valid PID and never probes an absent or unproved process", async () => {
 		const commands = runner("");
 		await expect(probeProcessBirth(0, { runner: commands })).rejects.toThrow(/Invalid process identity PID/);

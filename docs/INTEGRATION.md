@@ -194,8 +194,21 @@ writer ID, not the conversation owner; roster, task-board and lead-mailbox
 consumers capture the acquired lease so old callbacks cannot adopt a later lease.
 Teardown retains the controller when child cleanup is uncertain and fences writes
 before ending its lease. Root replacement or unavailable scoped identity refuses
-shared recovery; the current scoped identity/catalog implementation supports
-Linux/macOS, not Windows.
+shared recovery. Linux/macOS use native boot scope; Windows uses a hashed
+installation GUID and UTC boot time, plus the separate process-birth proof.
+Windows requires Windows PowerShell/CIM and positively verified private metadata
+ACLs and non-reparse paths. Missing or foreign scope stays unknown. This does not
+claim isolation across cloned Windows installations or container PID silos.
+Windows metadata operations do not enable physical cleanup: quarantine/deletion
+remain disabled on Windows.
+
+A reload may call the exact previous factory's in-memory teardown capability if
+its shutdown event was missed. Replacement waits for successful teardown and
+lease release; teardown failure remains fenced and preserves its original error.
+Ordinary startup cannot take over another live factory, and persisted PID/nonce
+receipts never grant this reload authority. After upgrading from an older build
+without that capability registration, fully exit Pi and resume in a fresh process
+once; repeatedly reloading cannot safely reconstruct a lost capability.
 
 The backend binds provisioning, activation and captured run/exit observations to
 that lease. Positive native exit (or never-launched proof) enters

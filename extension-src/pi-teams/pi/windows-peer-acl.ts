@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { resolveWindowsPowerShellPath } from "./windows-powershell.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_BUFFER = 32 * 1024;
@@ -36,12 +37,16 @@ export function resolveWindowsPeerAclScriptPath(moduleUrl = import.meta.url): st
 }
 
 /** Creates missing path components without traversing reparse points, protects the designated leaf, and audits all descendants. */
-export async function ensureWindowsPeerStorage(path: string, signal?: AbortSignal): Promise<boolean> {
+export async function ensureWindowsPeerStorage(
+	path: string,
+	signal?: AbortSignal,
+	options: { strictDescendantOwners?: boolean } = {},
+): Promise<boolean> {
 	if (process.platform !== "win32") return false;
 	try {
 		const scriptPath = resolveWindowsPeerAclScriptPath();
 		const { stdout } = await execFileAsync(
-			"powershell.exe",
+			resolveWindowsPowerShellPath(),
 			[
 				"-NoLogo",
 				"-NoProfile",
@@ -53,6 +58,7 @@ export async function ensureWindowsPeerStorage(path: string, signal?: AbortSigna
 				"-Path",
 				path,
 				"-ProvisionLeaf",
+				...(options.strictDescendantOwners ? ["-StrictDescendantOwners"] : []),
 			],
 			{ timeout: 15_000, maxBuffer: MAX_BUFFER, windowsHide: true, signal },
 		);

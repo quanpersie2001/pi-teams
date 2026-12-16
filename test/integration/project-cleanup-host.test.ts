@@ -697,3 +697,64 @@ describe("project cleanup filesystem adapter", () => {
 		expect(readFileSync(join(sessionB, "result.md"), "utf8")).toBe("other session artifact");
 	});
 });
+
+it("permits proven Windows metadata leases but never physical collection", async () => {
+	let proofs = 0;
+	const { host, identity } = fixture({
+		platform: "win32",
+		assertMetadataWritable: () => {
+			proofs++;
+		},
+	});
+	mkdirSync(host.gcDirectory, { recursive: true });
+	await host.transact((catalog) => {
+		catalog.sessions.push({
+			leaseId: "windows-lease",
+			sessionId: "session",
+			teamId: "team",
+			identity,
+			state: "active",
+			createdAt: 1,
+		});
+		return { value: undefined, changed: true };
+	});
+	expect((await host.readCatalog()).sessions[0]?.leaseId).toBe("windows-lease");
+	expect(existsSync(join(host.gcDirectory, "lock"))).toBe(false);
+	expect(proofs).toBeGreaterThan(1);
+	await expect(host.executeAction("any", "any")).rejects.toThrow(/Windows.*mutations are disabled/);
+	expect(existsSync(join(host.gcDirectory, "trash"))).toBe(false);
+});
+
+it("does not mutate metadata when Windows proof fails or is revoked", async () => {
+	let revoked = true;
+	const { host } = fixture({
+		platform: "win32",
+		assertMetadataWritable: () => {
+			if (revoked) throw new Error("revoked");
+		},
+	});
+	await expect(host.acquireLock()).rejects.toThrow("revoked");
+	expect(existsSync(host.root)).toBe(false);
+	revoked = false;
+	mkdirSync(host.gcDirectory, { recursive: true });
+	await host.transact(() => ({ value: undefined, changed: true }));
+	const before = readFileSync(join(host.gcDirectory, "catalog.v1.json"), "utf8");
+	await expect(
+		host.transact((catalog) => {
+			revoked = true;
+			catalog.generation++;
+			return { value: undefined, changed: true };
+		}),
+	).rejects.toThrow("revoked");
+	expect(readFileSync(join(host.gcDirectory, "catalog.v1.json"), "utf8")).toBe(before);
+	expect(readdirSync(host.gcDirectory).sort()).toEqual(["catalog.v1.json", "lock"]);
+});
+
+it("rejects unknown and symlink probes despite positive Windows metadata authority", async () => {
+	for (const result of [undefined, true]) {
+		const { host } = fixture({ platform: "win32", assertMetadataWritable: () => {}, isReparsePoint: () => result });
+		mkdirSync(join(host.root, ".gc-v1"), { recursive: true });
+		await expect(host.acquireLock()).rejects.toThrow(/proof is unavailable|reparse/);
+		expect(readdirSync(host.gcDirectory)).toEqual([]);
+	}
+});

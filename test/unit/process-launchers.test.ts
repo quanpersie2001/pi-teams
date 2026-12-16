@@ -11,6 +11,7 @@ import {
 	type ProcessLauncher,
 } from "../../extension-src/pi-teams/domain/process-launcher.js";
 import { createProcessLaunchers } from "../../extension-src/pi-teams/pi/process-launchers.js";
+import { resolveWindowsPowerShellPath } from "../../extension-src/pi-teams/pi/windows-powershell.js";
 
 interface Harness {
 	launcher: ProcessLauncher;
@@ -161,7 +162,7 @@ function windowsHeadlessHarness(): WindowsHeadlessHarness {
 	const taskkillFailures: Array<{ code: number; stderr: string }> = [];
 	const runner: LauncherCommandRunner = {
 		async run(command, args) {
-			if (command === "powershell.exe") {
+			if (command === resolveWindowsPowerShellPath()) {
 				if (probeFails) throw Object.assign(new Error("powershell.exe exited unsuccessfully"), { code: 1, stderr: "" });
 				const probed = /ProcessId=(\d+)/.exec(args.join(" "))?.[1];
 				if (probed !== String(pid)) return { stdout: "", stderr: "" };

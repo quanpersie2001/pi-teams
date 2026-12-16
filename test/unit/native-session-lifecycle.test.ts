@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
 	boardCount: 0,
 	executionCount: 0,
 	automationCount: 0,
+	harnessId: 0,
 }));
 
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
@@ -128,7 +129,7 @@ vi.mock("../../extension-src/pi-teams/pi/process-backend.js", () => ({
 }));
 vi.mock("../../extension-src/pi-teams/pi/registry-host.js", () => ({
 	createSubagentRunStore: () => ({}),
-	teamsArtifactDir: () => "/tmp/pi-teams-native-session-lifecycle-artifacts",
+	teamsArtifactDir: () => `/tmp/pi-teams-native-session-lifecycle-artifacts-${mocks.harnessId}`,
 }));
 vi.mock("../../extension-src/pi-teams/pi/rpc.js", () => ({
 	wireSubagentsRpc: () => {
@@ -197,6 +198,7 @@ type AppFixture = {
 };
 
 function createHarness() {
+	mocks.harnessId++;
 	const handlers = new Map<string, LifecycleHandler[]>();
 	const api = {
 		registerFlag: vi.fn(),

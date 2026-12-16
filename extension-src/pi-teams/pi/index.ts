@@ -23,6 +23,7 @@ import { loadSubagentsSettings } from "./config-host.js";
 import { createPiDeliveryHost, installLeadMailbox } from "./delivery-host.js";
 import { registerModelTools } from "./model-tools.js";
 import { createNativeCleanupSession, type NativeCleanupSession } from "./native-cleanup-session.js";
+import { createNativeSessionLifetime } from "./native-session-lifetime.js";
 import { createNativeTaskPublication } from "./native-task-publication.js";
 import { createNativeTraceProjectLock } from "./native-trace-lock.js";
 import { PeerRuntimeCleanupPendingError, type PeerRuntimeHandle, startPeerRuntime } from "./peer-runtime.js";
@@ -417,6 +418,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("session_compact", observeLeadBudget);
 	pi.on("session_tree", observeLeadBudget);
 
+	const nativeLifetime = createNativeSessionLifetime(teamsArtifactDir(configCwd), shutdownSession);
 	pi.on("session_start", async (_event, ctx) => {
 		const sessionId = ctx.sessionManager.getSessionId();
 		const generation = ++sessionLifecycleGeneration;
@@ -476,9 +478,23 @@ export default function (pi: ExtensionAPI): void {
 		// Env override (four launchers) wins over the settings key (auto|headless).
 		backend.setLauncherHint(resolveSessionLauncherHint(process.env, settings.backend));
 		try {
+			await nativeLifetime.start(sessionId, _event.reason, isCurrentStart);
+			if (!isCurrentStart()) {
+				await disposePeer(createdPeerRuntime);
+				return;
+			}
 			await app.sessionStart(sessionId);
 		} catch (error) {
 			if (!isCurrentStart()) return;
+			// A failed claim owns no lease; a later startup failure may still own
+			// the original capability and must keep its reload teardown registered.
+			let ownsController = false;
+			try {
+				ownsController = app.sessionWriteGuard?.() !== undefined;
+			} catch {
+				// No controller was acquired.
+			}
+			if (!ownsController) nativeLifetime.end();
 			if (peerRuntime === createdPeerRuntime) peerRuntime = undefined;
 			try {
 				await disposePeer(createdPeerRuntime);
@@ -666,12 +682,14 @@ export default function (pi: ExtensionAPI): void {
 				retryPeerCleanups(),
 			]).then(() => {});
 			await pendingSessionTeardown;
+			nativeLifetime.end();
 		} catch (error) {
 			console.warn(`[pi-teams] session teardown failed: ${error instanceof Error ? error.message : String(error)}`);
 			throw error;
 		}
 	});
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", shutdownSession);
+	async function shutdownSession(): Promise<void> {
 		const generation = ++sessionLifecycleGeneration;
 		const resources = detachSessionResources();
 		const teardownCtx = latestCtx;
@@ -699,10 +717,11 @@ export default function (pi: ExtensionAPI): void {
 				retryPeerCleanups(),
 			]).then(() => {});
 			await pendingSessionTeardown;
+			nativeLifetime.end();
 		} finally {
 			// Preserve the original context-clearing guarantee even if freezing
 			// admissions or invoking app teardown fails synchronously.
 			if (sessionLifecycleGeneration === generation && latestCtx === teardownCtx) latestCtx = undefined;
 		}
-	});
+	}
 }

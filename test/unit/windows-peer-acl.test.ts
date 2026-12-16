@@ -10,6 +10,7 @@ import {
 	parseWindowsAclEvidence,
 	resolveWindowsPeerAclScriptPath,
 } from "../../extension-src/pi-teams/pi/windows-peer-acl.js";
+import { resolveWindowsPowerShellPath } from "../../extension-src/pi-teams/pi/windows-powershell.js";
 
 const execFileAsync = promisify(execFile);
 const trustedModulePath = join(
@@ -20,7 +21,7 @@ const trustedModulePath = join(
 	"Modules",
 );
 const runPowerShell = (args: string[], options: Parameters<typeof execFileAsync>[2] = {}) =>
-	execFileAsync("powershell.exe", args, {
+	execFileAsync(resolveWindowsPowerShellPath(), args, {
 		...options,
 		env: { ...process.env, PSModulePath: trustedModulePath, ...options.env },
 	});
@@ -99,6 +100,29 @@ Write-Output '{"eligible":true}'
 				);
 				expect(fixture.stderr).toBe("");
 				if (!JSON.parse(fixture.stdout.trim()).eligible) skip();
+				// Cleanup metadata preparation must reject pre-existing foreign-owned
+				// entries instead of borrowing peer storage's descendant repair policy.
+				const strictFailure = await runPowerShell(
+					[
+						"-NoLogo",
+						"-NoProfile",
+						"-NonInteractive",
+						"-ExecutionPolicy",
+						"Bypass",
+						"-File",
+						resolveWindowsPeerAclScriptPath(),
+						"-Path",
+						root,
+						"-ProvisionLeaf",
+						"-StrictDescendantOwners",
+					],
+					{ timeout: 15_000, windowsHide: true },
+				).then(
+					() => undefined,
+					(cause: NodeJS.ErrnoException & { stderr?: string }) => cause,
+				);
+				expect(strictFailure).toBeDefined();
+				expect(JSON.parse(strictFailure?.stderr?.trim() ?? "{}").reason).toBe("wrong-descendant-owner");
 				const { stdout, stderr } = await runPowerShell(
 					[
 						"-NoLogo",

@@ -13,6 +13,7 @@ import { ProcessLaunchCleanupPendingError } from "../domain/process-launcher.js"
 import { createHerdrPaneLayoutAdapter } from "./herdr-pane-layout.js";
 import { type PaneSplitPlan, withTerminalPaneLayout } from "./terminal-pane-layout.js";
 import { createTmuxPaneLayoutAdapter } from "./tmux-pane-layout.js";
+import { resolveWindowsPowerShellPath } from "./windows-powershell.js";
 
 type TerminalLauncher = Omit<ProcessLauncher, "launch"> & {
 	launch(spec: ChildLaunchSpec, plan: PaneSplitPlan): Promise<LauncherHandle>;
@@ -172,7 +173,7 @@ async function readWindowsProcessIdentity(
 	try {
 		// wmic is removed from recent Windows 11; CIM through PowerShell stays queryable
 		// cross-process and returns CreationDate + CommandLine in a single probe.
-		const result = await runner.run("powershell.exe", [
+		const result = await runner.run(resolveWindowsPowerShellPath(), [
 			"-NoProfile",
 			"-NonInteractive",
 			"-Command",
@@ -1250,8 +1251,10 @@ export async function probeProcessBirth(
 	const alive = (options.isAlive ?? processExists)(pid);
 	if (alive === false) return { state: "dead" };
 	if (alive !== true) return { state: "unknown" };
-	const runner = options.runner ?? createDefaultCommandRunner(1_000);
-	if ((options.platform ?? process.platform) === "win32") {
+	const platform = options.platform ?? process.platform;
+	// A cold PowerShell/CIM startup can exceed the POSIX probe budget.
+	const runner = options.runner ?? createDefaultCommandRunner(platform === "win32" ? 5_000 : 1_000);
+	if (platform === "win32") {
 		const identity = await readWindowsProcessIdentity(runner, pid);
 		if (!identity) return { state: "unknown" };
 		const epoch = /^\/Date\((-?\d+)\)\/$/.exec(identity.creationDate);

@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory=$true)][string]$Path,
-  [switch]$ProvisionLeaf
+  [switch]$ProvisionLeaf,
+  [switch]$StrictDescendantOwners
 )
 $ErrorActionPreference = 'Stop'
 $stage = 'initialize'
@@ -109,7 +110,7 @@ try {
       if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'reparse-descendant' }
       $childAcl = Get-Acl -LiteralPath $childPath
       $childOwnerSid = Get-Sid $childAcl.Owner
-      if ($childOwnerSid -ne $sid -and (-not $ProvisionLeaf -or -not $adminDefaultOwner -or $childOwnerSid -ne $tokenOwnerSid)) { throw 'wrong-descendant-owner' }
+      if ($childOwnerSid -ne $sid -and ($StrictDescendantOwners -or -not $ProvisionLeaf -or -not $adminDefaultOwner -or $childOwnerSid -ne $tokenOwnerSid)) { throw 'wrong-descendant-owner' }
       $found = $false
       foreach ($rule in $childAcl.Access) {
         $ruleSid = Get-Sid $rule.IdentityReference

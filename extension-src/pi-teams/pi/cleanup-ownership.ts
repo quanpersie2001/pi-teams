@@ -4,12 +4,27 @@ import { closeSync, openSync, readlinkSync, readSync } from "node:fs";
 import type { LauncherCommandRunner } from "../domain/process-launcher.js";
 import { type CleanupHostIdentity, type CleanupOwnerProof, isCleanupHostIdentity } from "../domain/project-cleanup.js";
 import { type ProcessBirthProbe, probeProcessBirth } from "./process-launchers.js";
+import { resolveWindowsPowerShellPath } from "./windows-powershell.js";
 
 const MAX_SCOPE_FILE_BYTES = 128;
 const MAX_NAMESPACE_LINK_BYTES = 128;
 const SCOPE_COMMAND_TIMEOUT_MS = 1_000;
+const WINDOWS_SCOPE_COMMAND_TIMEOUT_MS = 5_000;
 const SCOPE_COMMAND_MAX_OUTPUT_BYTES = 256;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Resolve CIM only from PowerShell's trusted modules, never cwd/user module paths.
+const WINDOWS_SCOPE_COMMAND = [
+	"$ErrorActionPreference = 'Stop'",
+	"$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')",
+	"Import-Module -Name ([IO.Path]::Combine($env:PSModulePath, 'CimCmdlets', 'CimCmdlets.psd1')) -ErrorAction Stop",
+	"$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)",
+	"try { $key = $base.OpenSubKey('SOFTWARE\\Microsoft\\Cryptography', $false); try { $machineGuid = $key.GetValue('MachineGuid') } finally { if ($null -ne $key) { $key.Dispose() } } } finally { $base.Dispose() }",
+	"$os = @(CimCmdlets\\Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop)",
+	"if ($os.Count -ne 1 -or $os[0].LastBootUpTime -isnot [datetime]) { throw 'unproved-boot-scope' }",
+	"$ticks = $os[0].LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)",
+	"[pscustomobject]@{ machineGuid = $machineGuid; bootUtcTicks = $ticks } | ConvertTo-Json -Compress",
+].join("; ");
 
 export interface ScopedCleanupIdentity extends CleanupHostIdentity {
 	/** Opaque hash of this platform's boot and process-namespace scope; never a raw machine identifier. */
@@ -135,6 +150,31 @@ function createScopeReader(
 				const namespaceMatch = /^pid:\[(\d+)\]$/.exec(pidNamespace ?? "");
 				if (!bootId || !UUID_PATTERN.test(bootId) || !namespaceMatch) return undefined;
 				return `boot:${bootId}\0pidns:${namespaceMatch[1]}`;
+			}
+
+			if (platform === "win32") {
+				const output = await commandRunner.run(
+					resolveWindowsPowerShellPath(),
+					["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCOPE_COMMAND],
+					{ timeoutMs: WINDOWS_SCOPE_COMMAND_TIMEOUT_MS, maxOutputBytes: SCOPE_COMMAND_MAX_OUTPUT_BYTES },
+				);
+				if (Buffer.byteLength(output, "utf8") > SCOPE_COMMAND_MAX_OUTPUT_BYTES) return undefined;
+				const scope: unknown = JSON.parse(output);
+				if (typeof scope !== "object" || scope === null || Array.isArray(scope)) return undefined;
+				const record = scope as Record<string, unknown>;
+				if (
+					Object.keys(record).length !== 2 ||
+					typeof record.machineGuid !== "string" ||
+					record.machineGuid.length !== 36 ||
+					!UUID_PATTERN.test(record.machineGuid) ||
+					record.machineGuid === "00000000-0000-0000-0000-000000000000" ||
+					typeof record.bootUtcTicks !== "string" ||
+					record.bootUtcTicks !== record.bootUtcTicks.trim() ||
+					!/^[1-9][0-9]{0,18}$/.test(record.bootUtcTicks) ||
+					BigInt(record.bootUtcTicks) > 3155378975999999999n
+				)
+					return undefined;
+				return `machine:${record.machineGuid.toLowerCase()}\0boot-utc-ticks:${record.bootUtcTicks}`;
 			}
 
 			if (platform === "darwin") {

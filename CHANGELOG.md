@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- Preserve exact native session teardown authority across extension reloads without adopting live disk leases.
+- Support scoped Windows startup and protected metadata writes while keeping physical cleanup disabled.
+
 ## [0.1.20] - 2026-12-13
 
 ### Features

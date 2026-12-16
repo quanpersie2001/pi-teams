@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ProjectCleanupService } from "../app/project-cleanup-service.js";
@@ -26,6 +26,7 @@ import {
 import { createNativeReferencePublicationVerifier } from "./native-reference-publication.js";
 import { type ReferencePublicationInput, teamsArtifactDir } from "./registry-host.js";
 import type { NativeTraceAuthority } from "./trace-owned-host.js";
+import { createWindowsCleanupMetadataStorage } from "./windows-cleanup-metadata.js";
 
 /** Captured current-process observations, never reconstructed from persisted receipts. */
 export interface NativeCleanupAuthority {
@@ -70,10 +71,20 @@ export function createProjectSessionController(options: {
 		  }
 		| undefined;
 	let claiming = false;
+	const windowsStorage =
+		process.platform === "win32" ? createWindowsCleanupMetadataStorage(teamsArtifactDir(options.configCwd)) : undefined;
 	const host = new ProjectCleanupHostAdapter({
 		configCwd: options.configCwd,
 		getLockIdentity: () => identity,
 		proveLockOwner: (owner) => ownership.proveOwner(owner),
+		...(windowsStorage
+			? {
+					assertMetadataWritable: () => windowsStorage.assertWritable(),
+					withMetadataProof: (operation, paths) => windowsStorage.withProof(operation, paths),
+					recordMetadataCreation: (path, stats) => windowsStorage.recordMetadataCreation(path, stats),
+					isReparsePoint: (path, stats) => windowsStorage.isReparsePoint(path, stats),
+				}
+			: {}),
 	});
 	const service = new ProjectCleanupService({
 		host,
@@ -131,6 +142,10 @@ export function createProjectSessionController(options: {
 			try {
 				identity = await ownership.getSelfIdentity();
 				if (!identity) throw new Error("Scoped native controller identity is unavailable; shared recovery is fenced.");
+				if (windowsStorage) {
+					mkdirSync(host.root, { recursive: true, mode: 0o700 });
+					await windowsStorage.prepare();
+				}
 				const leaseId = await service.registerSession({
 					sessionId,
 					teamId: deriveTeamId(sessionId),
