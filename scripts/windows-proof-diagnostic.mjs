@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync,mkdirSync,realpathSync,lstatSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,6 +18,7 @@ try {
  const value=JSON.parse(raw);
  for(const row of value.paths??[]) {
   const rel=typeof row.path==='string'?relative(root,row.path):null;
+  assert.ok(rel!==null&&!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith(`..${sep}`), 'native proof must retain caller namespace');
   console.log('ROW',JSON.stringify({row,types:Object.fromEntries(Object.entries(row).map(([k,v])=>[k,typeof v])),relative:rel,within:rel!==null&&!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith(`..${sep}`),absolute:isAbsolute(row.path),rootResolved:resolve(root),rowResolved:resolve(row.path),stat:lstatSync(row.path)}));
  }
 } finally {process.chdir(repo);rmSync(fixture,{recursive:true,force:true});}

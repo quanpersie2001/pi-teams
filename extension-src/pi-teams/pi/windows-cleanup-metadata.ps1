@@ -81,6 +81,14 @@ function Repair-CreatedEntry([object]$Receipt) {
     if ($before[0] -ne $after[0] -or $before[1] -ne $after[1] -or (([uint32]$after[2] -band 1024) -ne 0)) { throw 'created-file-changed' }
   } finally { $handle.Dispose() }
 }
+function Get-CallerPath([string]$Target) {
+  # .NET Framework expands 8.3 aliases while Node retains the caller's spelling.
+  # Access checks still use native paths; serialize only verified descendants
+  # back into the original root namespace, never accept arbitrary aliases.
+  if (-not $Target.Equals($script:fullPath, [StringComparison]::OrdinalIgnoreCase) -and
+      -not $Target.StartsWith($script:fullPath + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'evidence-outside-root' }
+  return [string]::Concat($script:inputRoot, $Target.Substring($script:fullPath.Length))
+}
 # Evidence is bounded globally, including optional runtime subtrees. Never follow a reparse point.
 $observed = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
 function Observe([string]$Target, [bool]$Private) {
@@ -94,7 +102,7 @@ function Observe([string]$Target, [bool]$Private) {
   $size = 0
   if (-not $directory) { $size = $item.Length }
   $observed.Add($Target, [pscustomobject]@{
-    path=$Target; reparsePoint=$false; directory=$directory
+    path=(Get-CallerPath $Target); reparsePoint=$false; directory=$directory
     birthtimeMs=(Get-UnixMilliseconds $item.CreationTimeUtc)
     mtimeMs=(Get-UnixMilliseconds $item.LastWriteTimeUtc)
     size=$size
@@ -114,6 +122,7 @@ function Observe-Tree([string]$Target, [bool]$Private) {
   }
 }
 try {
+  $inputRoot = $Path.TrimEnd([IO.Path]::DirectorySeparatorChar)
   $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
   if ($Mode -eq 'Probe') {
     Assert-Ancestors ([IO.Path]::GetDirectoryName($fullPath))
